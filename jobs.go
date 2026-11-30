@@ -65,6 +65,7 @@ type Job struct {
 	cancelled  atomic.Bool
 	fileAnswer *ConflictChoice // "apply to all" answers
 	dirAnswer  *ConflictChoice
+	buf        []byte // reused across copyFile calls
 }
 
 // JobResult reports what a finished Job did.
@@ -137,7 +138,10 @@ func (j *Job) transfer(src, dst string) (string, error) {
 			if move {
 				return "", nil // moving onto itself: nothing to do
 			}
-			dst = uniquePath(dst, srcIsDir) // paste a copy next to the original
+			dst, err = uniquePath(dst, srcIsDir) // paste a copy next to the original
+			if err != nil {
+				return "", err
+			}
 		} else {
 			c := Conflict{
 				Src: src, Dst: dst,
@@ -151,7 +155,10 @@ func (j *Job) transfer(src, dst string) (string, error) {
 			case ConflictSkip:
 				return "", nil
 			case ConflictKeepBoth:
-				dst = uniquePath(dst, srcIsDir)
+				dst, err = uniquePath(dst, srcIsDir)
+				if err != nil {
+					return "", err
+				}
 			case ConflictReplace:
 				if c.ReplaceMeansMerge {
 					return dst, j.merge(src, dst)
@@ -246,8 +253,7 @@ func (j *Job) copyTree(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		os.Remove(dst) // replacing an existing symlink/file
-		return os.Symlink(target, dst)
+		return copySymlink(target, dst)
 	case mode.IsDir():
 		if err := os.Mkdir(dst, mode.Perm()|0o700); err != nil {
 			return err
@@ -261,13 +267,39 @@ func (j *Job) copyTree(src, dst string) error {
 				return err
 			}
 		}
-		os.Chmod(dst, mode.Perm())
+		if err := os.Chmod(dst, mode.Perm()); err != nil {
+			return err
+		}
 		return os.Chtimes(dst, info.ModTime(), info.ModTime())
 	case mode.IsRegular():
 		return j.copyFile(src, dst, info)
 	default:
 		return fmt.Errorf("%s: can't copy special file", filepath.Base(src))
 	}
+}
+
+// copySymlink creates a symlink at dst pointing to target, replacing an
+// existing entry atomically via rename so dst is never lost on failure.
+func copySymlink(target, dst string) error {
+	err := os.Symlink(target, dst)
+	if err == nil || !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".foonfiles-link-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	tmp.Close()
+	os.Remove(tmpName)
+	if err := os.Symlink(target, tmpName); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // copyFile copies a regular file via a temporary file in dst's folder, so a
@@ -279,7 +311,7 @@ func (j *Job) copyFile(src, dst string, info os.FileInfo) error {
 	}
 	defer in.Close()
 
-	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".foonfiles-*")
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".foonfiles-copy-*")
 	if err != nil {
 		return err
 	}
@@ -292,7 +324,10 @@ func (j *Job) copyFile(src, dst string, info os.FileInfo) error {
 		}
 	}()
 
-	buf := make([]byte, 1<<20)
+	if j.buf == nil {
+		j.buf = make([]byte, 1<<20)
+	}
+	buf := j.buf
 	for {
 		if j.cancelled.Load() {
 			return errCancelled
@@ -328,7 +363,7 @@ func (j *Job) copyFile(src, dst string, info os.FileInfo) error {
 
 // uniquePath returns "name (2).ext", "name (3).ext", … next to path, the
 // first that doesn't exist. Folders get no extension split.
-func uniquePath(path string, isDir bool) string {
+func uniquePath(path string, isDir bool) (string, error) {
 	dir, name := filepath.Split(path)
 	base, ext := name, ""
 	if !isDir {
@@ -346,15 +381,33 @@ func uniquePath(path string, isDir bool) string {
 	}
 	for ; ; n++ {
 		p := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", base, n, ext))
-		if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
-			return p
+		_, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return p, nil
+		}
+		if err != nil {
+			return "", err
 		}
 	}
 }
 
-// isInside reports whether path is dir or somewhere below it.
+// isInside reports whether path is dir or somewhere below it, resolving
+// symlinks on existing ancestors so symlinked destinations inside dir are
+// caught too.
 func isInside(path, dir string) bool {
-	path, dir = filepath.Clean(path), filepath.Clean(dir)
+	resolve := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		if parent, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+			return filepath.Join(parent, filepath.Base(p))
+		}
+		return filepath.Clean(p)
+	}
+	path, dir = resolve(path), resolve(dir)
+	if dir == string(filepath.Separator) {
+		return strings.HasPrefix(path, dir)
+	}
 	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
@@ -369,7 +422,12 @@ func sameFile(a, b string) bool {
 func newFolder(dir, name string) (string, error) {
 	p := filepath.Join(dir, name)
 	if _, err := os.Lstat(p); err == nil {
-		p = uniquePath(p, true)
+		p, err = uniquePath(p, true)
+		if err != nil {
+			return "", err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	return p, os.Mkdir(p, 0o755)
 }

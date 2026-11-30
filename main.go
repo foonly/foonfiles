@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func usage() {
@@ -32,24 +33,36 @@ func main() {
 
 	launcher, reuse := false, false
 	path := ""
+	endOfFlags := false
 
 	for _, arg := range os.Args[1:] {
-		switch arg {
-		case "--launcher", "-l":
-			launcher = true
-		case "--reuse-window":
-			reuse = true
-		case "--help", "-h":
-			usage()
-			return
-		default:
-			if path == "" {
-				path = arg
-			} else {
-				fmt.Fprintf(os.Stderr, "foonfiles: unexpected argument %q\n", arg)
+		if !endOfFlags {
+			switch arg {
+			case "--":
+				endOfFlags = true
+				continue
+			case "--launcher", "-l":
+				launcher = true
+				continue
+			case "--reuse-window":
+				reuse = true
+				continue
+			case "--help", "-h":
+				usage()
+				return
+			}
+			if strings.HasPrefix(arg, "-") && arg != "-" {
+				fmt.Fprintf(os.Stderr, "foonfiles: unknown option %q\n", arg)
 				usage()
 				os.Exit(2)
 			}
+		}
+		if path == "" {
+			path = arg
+		} else {
+			fmt.Fprintf(os.Stderr, "foonfiles: unexpected argument %q\n", arg)
+			usage()
+			os.Exit(2)
 		}
 	}
 

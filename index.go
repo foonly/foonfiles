@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,15 +23,16 @@ type Index struct {
 }
 
 type indexItem struct {
-	path    string // as on disk
-	lpath   string // lower-cased, for case-insensitive matching
-	nameOff int    // the file name is path[nameOff:]
-	depth   int32  // number of directories between the index root and this entry
-	isDir   bool
+	path     string // as on disk
+	lpath    string // lower-cased, for case-insensitive matching
+	nameOff  int    // the file name is path[nameOff:]
+	lnameOff int    // the lower-cased file name is lpath[lnameOff:]
+	depth    int32  // number of directories between the index root and this entry
+	isDir    bool
 }
 
 func (it *indexItem) name() string  { return it.path[it.nameOff:] }
-func (it *indexItem) lname() string { return it.lpath[it.nameOff:] }
+func (it *indexItem) lname() string { return it.lpath[it.lnameOff:] }
 
 // Len returns the number of indexed files and folders.
 func (ix *Index) Len() int { return len(ix.items) }
@@ -86,6 +88,53 @@ func ignored(rules []ignoreRule, rel []string, isDir bool) bool {
 	return false
 }
 
+const maxGitignoreBytes = 1 << 20 // 1 MiB
+
+// readGitignore reads a regular .gitignore file up to maxGitignoreBytes,
+// skipping special files (such as FIFOs) that could block indexing.
+func readGitignore(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxGitignoreBytes {
+		return nil, os.ErrInvalid
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxGitignoreBytes))
+}
+
+// dedupRoots cleans roots and drops duplicates as well as roots that are
+// already inside another configured root.
+func dedupRoots(roots []string) []string {
+	cleaned := make([]string, len(roots))
+	for i, r := range roots {
+		cleaned[i] = filepath.Clean(r)
+	}
+	sort.SliceStable(cleaned, func(i, j int) bool {
+		return len(cleaned[i]) < len(cleaned[j])
+	})
+	var out []string
+	sep := string(filepath.Separator)
+	for _, r := range cleaned {
+		covered := false
+		for _, prev := range out {
+			if r == prev || prev == sep || strings.HasPrefix(r, prev+sep) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // buildIndex walks every root in cfg and records the files and folders that
 // aren't hidden (unless cfg.Hidden) or ignored by cfg.Ignore or, if
 // cfg.Gitignore, by .gitignore files along the way. Symlinks are listed but
@@ -93,16 +142,16 @@ func ignored(rules []ignoreRule, rel []string, isDir bool) bool {
 func buildIndex(cfg Config) *Index {
 	ix := &Index{}
 	global := parseIgnore(cfg.Ignore, nil)
-	seen := map[string]bool{}
+	sep := string(filepath.Separator)
 
-	var walk func(dir string, rel []string, rules []ignoreRule)
-	walk = func(dir string, rel []string, rules []ignoreRule) {
+	var walk func(dir, ldir string, rel []string, rules []ignoreRule)
+	walk = func(dir, ldir string, rel []string, rules []ignoreRule) {
 		des, err := os.ReadDir(dir)
 		if err != nil {
 			return
 		}
 		if cfg.Gitignore {
-			if data, err := os.ReadFile(filepath.Join(dir, ".gitignore")); err == nil {
+			if data, err := readGitignore(filepath.Join(dir, ".gitignore")); err == nil {
 				extra := parseIgnore(strings.Split(string(data), "\n"), rel)
 				// copy so sibling folders don't see each other's rules
 				rules = append(append([]ignoreRule(nil), rules...), extra...)
@@ -119,32 +168,32 @@ func buildIndex(cfg Config) *Index {
 				continue
 			}
 			path := filepath.Join(dir, name)
-			lpath := strings.ToLower(path)
-			if len(lpath) != len(path) {
-				// lower-casing changed the byte length (rare non-ASCII case);
-				// fall back to the original so offsets stay valid
-				lpath = path
+			lname := strings.ToLower(name)
+			var lpath string
+			var lnameOff int
+			if dir == sep {
+				lpath = sep + lname
+				lnameOff = len(sep)
+			} else {
+				lpath = ldir + sep + lname
+				lnameOff = len(ldir) + len(sep)
 			}
 			ix.items = append(ix.items, indexItem{
-				path:    path,
-				lpath:   lpath,
-				nameOff: len(path) - len(name),
-				depth:   int32(len(childRel) - 1),
-				isDir:   isDir,
+				path:     path,
+				lpath:    lpath,
+				nameOff:  len(path) - len(name),
+				lnameOff: lnameOff,
+				depth:    int32(len(childRel) - 1),
+				isDir:    isDir,
 			})
 			if isDir {
-				walk(path, childRel, rules)
+				walk(path, lpath, childRel, rules)
 			}
 		}
 	}
 
-	for _, root := range cfg.Roots {
-		root = filepath.Clean(root)
-		if seen[root] {
-			continue
-		}
-		seen[root] = true
-		walk(root, nil, global)
+	for _, root := range dedupRoots(cfg.Roots) {
+		walk(root, strings.ToLower(root), nil, global)
 	}
 	return ix
 }

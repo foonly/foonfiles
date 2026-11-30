@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -115,14 +116,44 @@ func TestIndexGlobalIgnoreAndHidden(t *testing.T) {
 
 func TestIndexMultipleRoots(t *testing.T) {
 	a, b := t.TempDir(), t.TempDir()
-	mkTree(t, a, "one.txt")
+	mkTree(t, a, "one.txt", "sub/nested.txt")
 	mkTree(t, b, "two.txt")
-	ix := buildIndex(Config{Roots: []string{a, b, a}}) // duplicate root is skipped
-	if ix.Len() != 2 {
-		t.Fatalf("got %d entries, want 2", ix.Len())
+	// Duplicate and nested roots must not produce duplicate entries.
+	ix := buildIndex(Config{Roots: []string{filepath.Join(a, "sub"), a, b, a}})
+	if ix.Len() != 4 {
+		t.Fatalf("got %d entries, want 4", ix.Len())
 	}
 	if r := ix.Search("two", 5, nil); len(r) != 1 || r[0].Path != filepath.Join(b, "two.txt") {
 		t.Errorf("search across roots: %+v", r)
+	}
+	if r := ix.Search("nested", 5, nil); len(r) != 1 {
+		t.Errorf("nested root should not duplicate entries: %+v", r)
+	}
+}
+
+func TestIndexUnicodeCaseFolding(t *testing.T) {
+	root := t.TempDir()
+	// "İ" (U+0130, 2 UTF-8 bytes) lowercases to "i\u0307" (3 UTF-8 bytes).
+	mkTree(t, root, "İzmir/README.md", "İstanbul.txt")
+	ix := testIndex(root)
+	if r := ix.Search("readme", 5, nil); len(r) != 1 || r[0].Name != "README.md" {
+		t.Errorf("Search(readme) under İ folder = %+v", r)
+	}
+	if r := ix.Search("İSTANBUL", 5, nil); len(r) != 1 || r[0].Name != "İstanbul.txt" {
+		t.Errorf("Search(İSTANBUL) = %+v", r)
+	}
+}
+
+func TestIndexSkipsSpecialGitignore(t *testing.T) {
+	root := t.TempDir()
+	mkTree(t, root, "keep.txt")
+	fifo := filepath.Join(root, ".gitignore")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo not supported: %v", err)
+	}
+	ix := testIndex(root)
+	if ix.Len() != 1 || ix.items[0].name() != "keep.txt" {
+		t.Errorf("got %d entries, want only keep.txt", ix.Len())
 	}
 }
 
@@ -182,5 +213,11 @@ func TestDisplayPath(t *testing.T) {
 		if got := displayPath(in, "/home/u"); got != want {
 			t.Errorf("displayPath(%q) = %q, want %q", in, got, want)
 		}
+	}
+	if got := displayPath("/etc/hosts", ""); got != "/etc/hosts" {
+		t.Errorf("displayPath with empty home = %q", got)
+	}
+	if got := displayPath("/etc/hosts", "/"); got != "/etc/hosts" {
+		t.Errorf("displayPath with root home = %q", got)
 	}
 }

@@ -32,8 +32,10 @@ func historyPath() string {
 	if d := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(d) {
 		return filepath.Join(d, "foonfiles", "history")
 	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "state", "foonfiles", "history")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".local", "state", "foonfiles", "history")
+	}
+	return filepath.Join(os.TempDir(), "foonfiles", "history")
 }
 
 // loadHistory reads the history file. A missing file gives an empty history;
@@ -134,18 +136,37 @@ func (h *History) Save(now time.Time) error {
 
 	var b strings.Builder
 	for _, p := range paths {
-		if strings.ContainsAny(p, "\t\n") {
+		if strings.ContainsAny(p, "\t\n\r") {
 			continue // can't be stored in this format
 		}
 		e := h.entries[p]
 		fmt.Fprintf(&b, "%d\t%d\t%s\n", e.count, e.last.Unix(), p)
 	}
-	if err := os.MkdirAll(filepath.Dir(h.path), 0o755); err != nil {
+	dir := filepath.Dir(h.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := h.path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, ".history-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, h.path)
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			tmp.Close()
+			os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.WriteString(b.String()); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, h.path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }

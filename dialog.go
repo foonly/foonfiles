@@ -11,6 +11,17 @@ type dialogButton struct {
 	label, style string
 }
 
+// dialogReq holds a pending question when another dialog is already open.
+type dialogReq struct {
+	parent     *gtk.Window
+	title      string
+	body       string
+	checkLabel string
+	buttons    []dialogButton
+	def        int
+	onChoice   func(choice int, checked bool)
+}
+
 // dialog is a small modal question window. There is only one per process,
 // reused for every question, so its signal handlers are created once.
 type dialog struct {
@@ -21,9 +32,11 @@ type dialog struct {
 	buttons []*gtk.Button
 	styles  []string
 
+	parent uintptr // GtkWindow pointer of the active question's parent
 	// onChoice gets the index of the clicked button (-1 if the dialog was
 	// dismissed) and whether the check box was ticked.
 	onChoice func(choice int, checked bool)
+	queue    []dialogReq
 }
 
 const maxDialogButtons = 4
@@ -109,49 +122,105 @@ func getDialog() *dialog {
 
 // showDialog asks a question. checkLabel == "" hides the check box. The
 // button marked def gets the keyboard focus. onChoice is called once, on
-// the main thread.
+// the main thread. If another dialog is already open, this request is queued
+// and shown once the current one finishes.
 func showDialog(parent *gtk.Window, title, body, checkLabel string, buttons []dialogButton, def int, onChoice func(choice int, checked bool)) {
 	d := getDialog()
-	if d.onChoice != nil {
-		// a question is already open; answer it as dismissed first
-		d.finish(-1)
+	req := dialogReq{
+		parent:     parent,
+		title:      title,
+		body:       body,
+		checkLabel: checkLabel,
+		buttons:    buttons,
+		def:        def,
+		onChoice:   onChoice,
 	}
-	d.onChoice = onChoice
-	d.win.SetTransientFor(parent)
-	d.title.SetText(title)
-	d.body.SetText(body)
-	d.body.SetVisible(body != "")
-	d.check.SetLabel(checkLabel)
+	if d.onChoice != nil {
+		d.queue = append(d.queue, req)
+		return
+	}
+	d.present(req)
+}
+
+func (d *dialog) present(req dialogReq) {
+	d.onChoice = req.onChoice
+	d.parent = 0
+	if req.parent != nil {
+		d.parent = req.parent.GoPointer()
+	}
+	d.win.SetTransientFor(req.parent)
+	d.title.SetText(req.title)
+	d.body.SetText(req.body)
+	d.body.SetVisible(req.body != "")
+	d.check.SetLabel(req.checkLabel)
 	d.check.SetActive(false)
-	d.check.SetVisible(checkLabel != "")
+	d.check.SetVisible(req.checkLabel != "")
 	for i, b := range d.buttons {
 		if d.styles[i] != "" {
 			b.RemoveCssClass(d.styles[i])
 			d.styles[i] = ""
 		}
-		if i >= len(buttons) {
+		if i >= len(req.buttons) {
 			b.SetVisible(false)
 			continue
 		}
-		b.SetLabel(buttons[i].label)
+		b.SetLabel(req.buttons[i].label)
 		b.SetVisible(true)
-		if buttons[i].style != "" {
-			b.AddCssClass(buttons[i].style)
-			d.styles[i] = buttons[i].style
+		if req.buttons[i].style != "" {
+			b.AddCssClass(req.buttons[i].style)
+			d.styles[i] = req.buttons[i].style
 		}
 	}
 	d.win.Present()
-	if def >= 0 && def < len(buttons) {
-		d.buttons[def].GrabFocus()
+	if req.def >= 0 && req.def < len(req.buttons) {
+		d.buttons[req.def].GrabFocus()
+	}
+}
+
+// dismissDialogFor cancels any active or queued dialog belonging to parent,
+// e.g. when that window is closing.
+func dismissDialogFor(parent *gtk.Window) {
+	if theDialog == nil || parent == nil {
+		return
+	}
+	ptr := parent.GoPointer()
+	d := theDialog
+
+	// Drop queued requests for this parent first so finishing the active
+	// dialog won't present another one for the closing window.
+	var dismissed []func(int, bool)
+	kept := d.queue[:0]
+	for _, req := range d.queue {
+		if req.parent != nil && req.parent.GoPointer() == ptr {
+			if req.onChoice != nil {
+				dismissed = append(dismissed, req.onChoice)
+			}
+			continue
+		}
+		kept = append(kept, req)
+	}
+	d.queue = kept
+	for _, cb := range dismissed {
+		cb(-1, false)
+	}
+
+	if d.onChoice != nil && d.parent == ptr {
+		d.finish(-1)
 	}
 }
 
 func (d *dialog) finish(choice int) {
 	cb := d.onChoice
 	d.onChoice = nil
+	d.parent = 0
 	checked := d.check.GetActive()
 	d.win.SetVisible(false)
 	if cb != nil {
 		cb(choice, checked)
+	}
+	if d.onChoice == nil && len(d.queue) > 0 {
+		next := d.queue[0]
+		d.queue = d.queue[1:]
+		d.present(next)
 	}
 }

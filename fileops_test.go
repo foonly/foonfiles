@@ -39,6 +39,31 @@ func TestListDirSortsDirsFirst(t *testing.T) {
 	}
 }
 
+func TestListDirSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	targetDir := t.TempDir()
+	if err := os.Symlink(targetDir, filepath.Join(dir, "dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "broken")); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := listDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("got %d entries, want 2: %+v", len(entries), entries)
+	}
+	if entries[0].Name != "dirlink" || !entries[0].IsDir {
+		t.Errorf("dirlink = %+v, want IsDir=true and sorted first", entries[0])
+	}
+	if entries[1].Name != "broken" || entries[1].IsDir {
+		t.Errorf("broken = %+v, want IsDir=false", entries[1])
+	}
+}
+
 func TestSearchRanksPrefixFirstAndSkipsHidden(t *testing.T) {
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, ".hidden"), 0o755)

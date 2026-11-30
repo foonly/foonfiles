@@ -17,8 +17,11 @@ const iconSize = 24
 // the MIME type GIO guesses from the file name alone (no file is opened), so
 // they are cheap enough to compute while scrolling. Everything here runs on
 // the GTK main thread only.
+const maxCachedKeys = 2048
+
 var (
-	iconsByKey  = map[string]gio.Icon{} // file-name key -> icon
+	typeByKey   = map[string]string{}   // file-name key -> MIME content type (bounded)
+	iconsByType = map[string]gio.Icon{} // MIME content type -> icon (bounded by installed MIME types)
 	themedIcons = map[string]gio.Icon{} // icon names -> icon
 	specialDirs map[string]string       // folder path -> icon name
 )
@@ -56,18 +59,25 @@ func fileIcon(name string) gio.Icon {
 	if i := strings.IndexByte(name, '.'); i > 0 {
 		key = "x" + name[i:] // "x.tar.gz"; the leading part doesn't matter
 	}
-	if icon, ok := iconsByKey[key]; ok {
+	ctype, ok := typeByKey[key]
+	if !ok {
+		var uncertain bool
+		ctype = gio.ContentTypeGuess(key, nil, 0, &uncertain)
+		if len(typeByKey) >= maxCachedKeys {
+			clear(typeByKey)
+		}
+		typeByKey[key] = ctype
+	}
+	if icon, ok := iconsByType[ctype]; ok {
 		return icon
 	}
-	var uncertain bool
-	ctype := gio.ContentTypeGuess(key, nil, 0, &uncertain)
 	var icon gio.Icon = themedIcon("text-x-generic", "application-octet-stream")
 	if ctype != "" {
 		if ci := gio.ContentTypeGetIcon(ctype); ci != nil {
 			icon = ci
 		}
 	}
-	iconsByKey[key] = icon
+	iconsByType[ctype] = icon
 	return icon
 }
 

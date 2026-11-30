@@ -68,8 +68,10 @@ func configDir() string {
 	if d := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(d) {
 		return filepath.Join(d, "foonfiles")
 	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "foonfiles")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "foonfiles")
+	}
+	return filepath.Join(os.TempDir(), "foonfiles", "config")
 }
 
 // loadConfig reads the config and ignore files, creating them with the
@@ -152,6 +154,9 @@ func parseConfig(text, home string) (Config, []error) {
 			warns = append(warns, fmt.Errorf("config line %d: unknown setting %q", n, key))
 		}
 	}
+	if err := sc.Err(); err != nil {
+		warns = append(warns, fmt.Errorf("reading config: %w", err))
+	}
 	if len(cfg.Roots) == 0 {
 		cfg.Roots = []string{home}
 	}
@@ -175,6 +180,10 @@ func expandHome(p, home string) string {
 
 // displayPath shortens paths under home to "~/…".
 func displayPath(p, home string) string {
+	if home == "" || home == string(filepath.Separator) {
+		return p
+	}
+	home = strings.TrimSuffix(home, string(filepath.Separator))
 	if p == home {
 		return "~"
 	}

@@ -31,10 +31,17 @@ func listDir(dir string) ([]Entry, error) {
 		if err != nil {
 			continue
 		}
+		full := filepath.Join(dir, de.Name())
+		isDir := de.IsDir()
+		if !isDir && de.Type()&os.ModeSymlink != 0 {
+			if target, err := os.Stat(full); err == nil && target.IsDir() {
+				isDir = true
+			}
+		}
 		entries = append(entries, Entry{
 			Name:  de.Name(),
-			Path:  filepath.Join(dir, de.Name()),
-			IsDir: de.IsDir(),
+			Path:  full,
+			IsDir: isDir,
 			Size:  info.Size(),
 			Mtime: info.ModTime(),
 		})

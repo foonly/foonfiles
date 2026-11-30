@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -60,6 +61,17 @@ func TestCopyFilesAndFolders(t *testing.T) {
 	// no temp files left behind
 	if m, _ := filepath.Glob(filepath.Join(dst, ".*foonfiles-*")); len(m) != 0 {
 		t.Errorf("temp files left: %v", m)
+	}
+
+	// replacing an existing symlink atomically
+	os.Remove(filepath.Join(src, "link"))
+	os.Symlink("updated.txt", filepath.Join(src, "link"))
+	res = (&Job{Kind: JobCopy, Srcs: []string{filepath.Join(src, "link")}, DstDir: dst, Ask: always(ConflictReplace, false, nil)}).Run()
+	if len(res.Errors) != 0 {
+		t.Fatalf("replace symlink: %+v", res)
+	}
+	if target, _ := os.Readlink(filepath.Join(dst, "link")); target != "updated.txt" {
+		t.Errorf("replaced symlink target = %q, want updated.txt", target)
 	}
 }
 
@@ -191,6 +203,30 @@ func TestCopyFolderIntoItself(t *testing.T) {
 	if len(res.Errors) != 1 || exists(filepath.Join(dir, "a/b/a")) {
 		t.Errorf("copy into itself: %+v", res)
 	}
+
+	// Symlinked destination pointing inside src must also be rejected.
+	link := filepath.Join(dir, "link-to-b")
+	if err := os.Symlink(filepath.Join(dir, "a/b"), link); err != nil {
+		t.Fatal(err)
+	}
+	res = (&Job{Kind: JobCopy, Srcs: []string{filepath.Join(dir, "a")}, DstDir: link}).Run()
+	if len(res.Errors) != 1 || exists(filepath.Join(dir, "a/b/a")) {
+		t.Errorf("copy into itself via symlink: %+v", res)
+	}
+
+	if !isInside("/foo", "/") {
+		t.Error("isInside(/foo, /) should be true")
+	}
+}
+
+func TestCopyLongFilename(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	longName := strings.Repeat("a", 246) + ".txt" // 250 bytes, near NAME_MAX (255)
+	mkTree(t, src, longName)
+	res := (&Job{Kind: JobCopy, Srcs: []string{filepath.Join(src, longName)}, DstDir: dst}).Run()
+	if len(res.Errors) != 0 || !exists(filepath.Join(dst, longName)) {
+		t.Fatalf("copy long filename: %+v", res)
+	}
 }
 
 func TestDeleteAndTrash(t *testing.T) {
@@ -223,9 +259,21 @@ func TestUniquePath(t *testing.T) {
 		"x (2)":     "x (3)",
 	} {
 		isDir := in == "folder.d"
-		if got := filepath.Base(uniquePath(filepath.Join(dir, in), isDir)); got != want {
-			t.Errorf("uniquePath(%q) = %q, want %q", in, got, want)
+		got, err := uniquePath(filepath.Join(dir, in), isDir)
+		if err != nil {
+			t.Fatalf("uniquePath(%q): %v", in, err)
 		}
+		if filepath.Base(got) != want {
+			t.Errorf("uniquePath(%q) = %q, want %q", in, filepath.Base(got), want)
+		}
+	}
+
+	// Non-ENOENT errors (e.g. ENOTDIR, ENAMETOOLONG) must return an error rather than loop forever.
+	if _, err := uniquePath(filepath.Join(dir, "a.txt", "child"), false); err == nil {
+		t.Error("uniquePath under a regular file should return an error")
+	}
+	if _, err := uniquePath(filepath.Join(dir, strings.Repeat("x", 300)), false); err == nil {
+		t.Error("uniquePath with an overly long name should return an error")
 	}
 }
 

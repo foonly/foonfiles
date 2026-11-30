@@ -36,6 +36,10 @@ func layerShellMapped(lib string) bool {
 
 func findLayerShell() string {
 	if p := os.Getenv("FOONFILES_LAYER_SHELL_LIB"); p != "" {
+		if _, err := os.Stat(p); err != nil {
+			fmt.Fprintf(os.Stderr, "foonfiles: FOONFILES_LAYER_SHELL_LIB=%q: %v\n", p, err)
+			return ""
+		}
 		return p
 	}
 	for _, p := range layerShellCandidates {
@@ -57,8 +61,13 @@ func ensureLayerShellPreloaded() string {
 	if layerShellMapped(lib) || os.Getenv("FOONFILES_NO_PRELOAD") != "" {
 		return lib
 	}
+	if preloadAttempted {
+		fmt.Fprintf(os.Stderr, "foonfiles: %s is still not mapped after re-exec; continuing without preload\n", lib)
+		return lib
+	}
 	pre := os.Getenv("LD_PRELOAD")
 	os.Setenv(origPreloadVar, pre)
+	os.Setenv(preloadTriedVar, "1")
 	if pre != "" {
 		pre = lib + ":" + pre
 	} else {
@@ -75,13 +84,24 @@ func ensureLayerShellPreloaded() string {
 	return ""
 }
 
-// origPreloadVar carries the user's LD_PRELOAD across the re-exec, so that it
-// can be restored and programs we launch don't inherit gtk4-layer-shell.
-const origPreloadVar = "FOONFILES_ORIG_LD_PRELOAD"
+const (
+	// origPreloadVar carries the user's LD_PRELOAD across the re-exec, so that
+	// it can be restored and programs we launch don't inherit gtk4-layer-shell.
+	origPreloadVar = "FOONFILES_ORIG_LD_PRELOAD"
+	// preloadTriedVar prevents an infinite re-exec loop if LD_PRELOAD fails to
+	// map the library.
+	preloadTriedVar = "FOONFILES_PRELOAD_TRIED"
+)
+
+var preloadAttempted bool
 
 // restoreLDPreload undoes the re-exec's LD_PRELOAD for child processes. The
 // library stays loaded in this process; only the environment changes.
 func restoreLDPreload() {
+	if _, ok := os.LookupEnv(preloadTriedVar); ok {
+		preloadAttempted = true
+		os.Unsetenv(preloadTriedVar)
+	}
 	orig, ok := os.LookupEnv(origPreloadVar)
 	if !ok {
 		return

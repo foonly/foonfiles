@@ -116,24 +116,39 @@ type normalUI struct {
 	hasUp   bool             // the first row is ".."
 	rows    map[uintptr]*row // by GtkListItem pointer
 
-	renamePath string // entry being renamed (or about to be, once its row is bound)
-	renaming   *row   // row whose rename field is open
-	job        *Job   // the job this window started, while it runs
-	closed     bool
+	renamePath   string // entry being renamed (or about to be, once its row is bound)
+	renaming     *row   // row whose rename field is open
+	job          *Job   // the job this window started, while it runs
+	ownedObjects []uintptr
+	closed       bool
 }
 
 // row holds the widgets of one list row.
 type row struct {
-	ui    *normalUI
-	item  uintptr // GtkListItem
-	box   *gtk.Box
-	icon  *gtk.Image
-	stack *gtk.Stack
-	name  *gtk.Label
-	edit  *gtk.Entry
-	size  *gtk.Label
-	mod   *gtk.Label
-	path  string // bound path, "" while unbound
+	ui       *normalUI
+	item     uintptr // GtkListItem
+	box      *gtk.Box
+	icon     *gtk.Image
+	stack    *gtk.Stack
+	name     *gtk.Label
+	edit     *gtk.Entry
+	size     *gtk.Label
+	mod      *gtk.Label
+	keysPtr  uintptr
+	focusPtr uintptr
+	path     string // bound path, "" while unbound
+}
+
+func (ui *normalUI) registerObject(ptr uintptr) {
+	uiByObject[ptr] = ui
+	ui.ownedObjects = append(ui.ownedObjects, ptr)
+}
+
+func (r *row) cleanup() {
+	delete(rowByObject, r.box.GoPointer())
+	delete(rowByObject, r.edit.GoPointer())
+	delete(rowByObject, r.keysPtr)
+	delete(rowByObject, r.focusPtr)
 }
 
 // Signal handlers are shared by all windows and rows (purego can only make
@@ -155,7 +170,7 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 	win.SetDefaultSize(820, 560)
 	win.ConnectCloseRequest(&nCloseRequest)
 	ui.win = win
-	uiByObject[win.GoPointer()] = ui
+	ui.registerObject(win.GoPointer())
 	normalWindows[win.GoPointer()] = ui
 
 	box := gtk.NewBox(gtk.OrientationVerticalValue, 0)
@@ -172,7 +187,7 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 	ui.sel = gtk.NewMultiSelection(ui.paths)
 
 	factory := gtk.NewSignalListItemFactory()
-	uiByObject[factory.GoPointer()] = ui
+	ui.registerObject(factory.GoPointer())
 	factory.ConnectSetup(&nSetup)
 	factory.ConnectBind(&nBind)
 	factory.ConnectUnbind(&nUnbind)
@@ -180,12 +195,12 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 
 	ui.list = gtk.NewListView(ui.sel, &factory.ListItemFactory)
 	ui.list.SetEnableRubberband(true)
-	uiByObject[ui.list.GoPointer()] = ui
+	ui.registerObject(ui.list.GoPointer())
 	ui.list.ConnectActivate(&nActivate)
 
 	click := gtk.NewGestureClick()
 	click.SetButton(3) // right button
-	uiByObject[click.GoPointer()] = ui
+	ui.registerObject(click.GoPointer())
 	click.ConnectPressed(&nRightClick)
 	ui.list.AddController(&click.EventController)
 
@@ -204,7 +219,7 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 	ui.status.Append(&ui.statusLabel.Widget)
 	ui.statusCancel = gtk.NewButtonWithLabel("Cancel")
 	ui.statusCancel.AddCssClass("flat")
-	uiByObject[ui.statusCancel.GoPointer()] = ui
+	ui.registerObject(ui.statusCancel.GoPointer())
 	ui.statusCancel.ConnectClicked(&nCancelJob)
 	ui.status.Append(&ui.statusCancel.Widget)
 	ui.status.SetVisible(false)
@@ -219,7 +234,7 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 
 	keys := gtk.NewEventControllerKey()
 	keys.SetPropagationPhase(gtk.PhaseCaptureValue)
-	uiByObject[keys.GoPointer()] = ui
+	ui.registerObject(keys.GoPointer())
 	keys.ConnectKeyPressed(&nKey)
 	win.AddController(&keys.EventController)
 
@@ -241,10 +256,14 @@ func applyNormalCSS() {
 	if normalCSSApplied {
 		return
 	}
+	display := gdk.DisplayGetDefault()
+	if display == nil {
+		return
+	}
 	normalCSSApplied = true
 	css := gtk.NewCssProvider()
 	css.LoadFromString(normalCSS)
-	gtk.StyleContextAddProviderForDisplay(gdk.DisplayGetDefault(), css, uint32(gtk.STYLE_PROVIDER_PRIORITY_APPLICATION))
+	gtk.StyleContextAddProviderForDisplay(display, css, uint32(gtk.STYLE_PROVIDER_PRIORITY_APPLICATION))
 }
 
 // ---- actions and the context menu ------------------------------------------
@@ -298,7 +317,7 @@ func (ui *normalUI) addActions() {
 		act := gio.NewSimpleAction(a.name, nil)
 		act.ConnectActivate(&nAction)
 		actionNames[act.GoPointer()] = a.name
-		uiByObject[act.GoPointer()] = ui
+		ui.registerObject(act.GoPointer())
 		ui.win.AddAction(act)
 		ui.actions[a.name] = act
 	}
@@ -340,12 +359,18 @@ func (ui *normalUI) updateActions() {
 var (
 	nSetup = func(f gtk.SignalListItemFactory, item uintptr) {
 		ui := uiByObject[f.GoPointer()]
+		if ui == nil {
+			return
+		}
 		r := ui.makeRow(item)
 		ui.rows[item] = r
 		gtk.ListItemNewFromInternalPtr(item).SetChild(&r.box.Widget)
 	}
 	nBind = func(f gtk.SignalListItemFactory, item uintptr) {
 		ui := uiByObject[f.GoPointer()]
+		if ui == nil {
+			return
+		}
 		r := ui.rows[item]
 		if r == nil {
 			return
@@ -363,6 +388,9 @@ var (
 	}
 	nUnbind = func(f gtk.SignalListItemFactory, item uintptr) {
 		ui := uiByObject[f.GoPointer()]
+		if ui == nil {
+			return
+		}
 		if r := ui.rows[item]; r != nil {
 			if ui.renaming == r {
 				ui.endRename(false) // scrolled away while renaming
@@ -372,39 +400,63 @@ var (
 	}
 	nTeardown = func(f gtk.SignalListItemFactory, item uintptr) {
 		ui := uiByObject[f.GoPointer()]
+		if ui == nil {
+			return
+		}
 		if r := ui.rows[item]; r != nil {
-			delete(rowByObject, r.edit.GoPointer())
-			delete(rowByObject, r.box.GoPointer())
+			r.cleanup()
 		}
 		delete(ui.rows, item)
 	}
 	nActivate = func(l gtk.ListView, pos uint32) {
-		uiByObject[l.GoPointer()].activate(int(pos))
+		if ui := uiByObject[l.GoPointer()]; ui != nil {
+			ui.activate(int(pos))
+		}
 	}
 	nCloseRequest = func(w gtk.Window) bool {
 		ui := uiByObject[w.GoPointer()]
+		if ui == nil {
+			return false
+		}
 		ui.closed = true
 		if ui.job != nil {
 			ui.job.Cancel()
 		}
+		dismissDialogFor(&ui.win.Window)
 		ui.menu.Unparent()
 		delete(normalWindows, w.GoPointer())
+		for _, ptr := range ui.ownedObjects {
+			delete(uiByObject, ptr)
+			delete(actionNames, ptr)
+		}
+		ui.ownedObjects = nil
+		for item, r := range ui.rows {
+			r.cleanup()
+			delete(ui.rows, item)
+		}
 		return false // let it close
 	}
 	nAction = func(a gio.SimpleAction, _ uintptr) {
-		uiByObject[a.GoPointer()].runAction(actionNames[a.GoPointer()])
+		if ui := uiByObject[a.GoPointer()]; ui != nil {
+			ui.runAction(actionNames[a.GoPointer()])
+		}
 	}
 	nCancelJob = func(b gtk.Button) {
-		if ui := uiByObject[b.GoPointer()]; ui.job != nil {
+		if ui := uiByObject[b.GoPointer()]; ui != nil && ui.job != nil {
 			ui.job.Cancel()
 			ui.setStatus("Cancelling…", false, true)
 		}
 	}
 	nRightClick = func(g gtk.GestureClick, _ int32, x, y float64) {
-		uiByObject[g.GoPointer()].showMenu(x, y)
+		if ui := uiByObject[g.GoPointer()]; ui != nil {
+			ui.showMenu(x, y)
+		}
 	}
 	nKey = func(c gtk.EventControllerKey, keyval, _ uint32, state gdk.ModifierType) bool {
-		return uiByObject[c.GoPointer()].onKey(keyval, state)
+		if ui := uiByObject[c.GoPointer()]; ui != nil {
+			return ui.onKey(keyval, state)
+		}
+		return false
 	}
 	nRenameActivate = func(e gtk.Entry) {
 		if r := rowByObject[e.GoPointer()]; r != nil && r.ui.renaming == r {
@@ -472,11 +524,13 @@ func (ui *normalUI) makeRow(item uintptr) *row {
 	rowByObject[r.edit.GoPointer()] = r
 	r.edit.ConnectActivate(&nRenameActivate)
 	keys := gtk.NewEventControllerKey()
-	rowByObject[keys.GoPointer()] = r
+	r.keysPtr = keys.GoPointer()
+	rowByObject[r.keysPtr] = r
 	keys.ConnectKeyPressed(&nRenameKey)
 	r.edit.AddController(&keys.EventController)
 	focus := gtk.NewEventControllerFocus()
-	rowByObject[focus.GoPointer()] = r
+	r.focusPtr = focus.GoPointer()
+	rowByObject[r.focusPtr] = r
 	focus.ConnectLeave(&nRenameFocusLeave)
 	r.edit.AddController(&focus.EventController)
 
@@ -905,7 +959,7 @@ func (ui *normalUI) paste() {
 	dir := ui.dir
 	readClipboardFiles(func(paths []string, cut bool, err error) {
 		switch {
-		case ui.closed:
+		case ui.closed, ui.job != nil:
 		case err != nil:
 			ui.setStatus("Can't read the clipboard: "+err.Error(), true, false)
 		case len(paths) == 0:
@@ -938,7 +992,7 @@ func (ui *normalUI) deleteSelection() {
 	showDialog(&ui.win.Window, title, "This can't be undone.", "",
 		[]dialogButton{{"Cancel", ""}, {"Delete", "destructive-action"}}, 0,
 		func(choice int, _ bool) {
-			if choice == 1 && !ui.closed {
+			if choice == 1 && !ui.closed && ui.job == nil {
 				ui.startJob(&Job{Kind: JobDelete, Srcs: paths}, false)
 			}
 		})

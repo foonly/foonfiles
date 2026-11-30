@@ -78,13 +78,25 @@ func TestHistoryRoundTrip(t *testing.T) {
 	h.Record("/home/u/Documents", now)
 	h.Record("/home/u/Documents", now)
 	h.Record("/home/u/old.txt", now.Add(-60*24*time.Hour))
+	h.Record("/home/u/bad\rname", now)
 	if err := h.Save(now); err != nil {
 		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	} else if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("history permissions = %o, want 0600", perm)
+	}
+	if m, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".history-*.tmp")); len(m) != 0 {
+		t.Errorf("temp files left behind: %v", m)
 	}
 
 	h2, err := loadHistory(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if h2.entries["/home/u/bad\rname"] != nil {
+		t.Error("path containing CR should not be persisted")
 	}
 	s := h2.Scores(now)
 	if s["/home/u/Documents"] != 8 { // 2 opens × 4 (today)

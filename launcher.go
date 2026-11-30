@@ -29,6 +29,7 @@ type launcherUI struct {
 	history *History // nil until loaded together with the index
 	results []Entry
 	cancel  chan struct{}
+	closed  bool
 }
 
 func runLauncher() {
@@ -41,7 +42,7 @@ func runLauncher() {
 	// is open just re-activates this process, which re-focuses the window.
 	var ui *launcherUI
 	activate := func(gio.Application) {
-		if ui != nil {
+		if ui != nil && !ui.closed {
 			ui.search.SetText("")
 			ui.win.Present()
 			ui.search.GrabFocus()
@@ -121,13 +122,20 @@ func newLauncher(app *gtk.Application) *launcherUI {
 	keys.ConnectKeyPressed(&onKey)
 	win.AddController(&keys.EventController)
 
-	keep(&onChanged, &onActivate, &onRow, &onKey)
+	onClose := func(gtk.Window) bool {
+		if !ui.closed {
+			ui.closed = true
+			close(ui.cancel)
+		}
+		return false
+	}
+	win.ConnectCloseRequest(&onClose)
+
+	keep(&onChanged, &onActivate, &onRow, &onKey, &onClose)
 
 	win.Present()
 	ui.search.GrabFocus()
 
-	// Build the file index once in the background. Anything typed meanwhile
-	// is searched as soon as it is ready.
 	// Load the history first (it's tiny) so the most-used entries show right
 	// away, then build the file index in the background. Anything typed
 	// meanwhile is searched as soon as the index is ready.
@@ -138,6 +146,9 @@ func newLauncher(app *gtk.Application) *launcherUI {
 		}
 		boost := hist.Scores(time.Now())
 		runOnMain(func() {
+			if ui.closed {
+				return
+			}
 			ui.history = hist
 			ui.onSearchChanged()
 		})
@@ -149,6 +160,9 @@ func newLauncher(app *gtk.Application) *launcherUI {
 		idx := buildIndex(cfg)
 		idx.boost = boost
 		runOnMain(func() {
+			if ui.closed {
+				return
+			}
 			ui.index = idx
 			ui.search.SetPlaceholderText(fmt.Sprintf("Search %d files and folders …", idx.Len()))
 			ui.onSearchChanged()
@@ -192,6 +206,9 @@ window.foonfiles-launcher {
 // ~/.config/foonfiles/launcher.css (if any) on top of it.
 func applyLauncherCSS() {
 	display := gdk.DisplayGetDefault()
+	if display == nil {
+		return
+	}
 	css := gtk.NewCssProvider()
 	css.LoadFromString(launcherCSS)
 	gtk.StyleContextAddProviderForDisplay(display, css, uint32(gtk.STYLE_PROVIDER_PRIORITY_APPLICATION))
@@ -207,6 +224,9 @@ func applyLauncherCSS() {
 // onSearchChanged starts a new background search, cancelling the previous
 // one. With an empty query it lists the most-used entries from the history.
 func (ui *launcherUI) onSearchChanged() {
+	if ui.closed {
+		return
+	}
 	close(ui.cancel)
 	ui.cancel = make(chan struct{})
 	q := strings.TrimSpace(ui.search.GetText())
@@ -229,6 +249,9 @@ func (ui *launcherUI) onSearchChanged() {
 	go func() {
 		res := find()
 		runOnMain(func() {
+			if ui.closed {
+				return
+			}
 			select {
 			case <-cancel: // superseded by a newer query
 			default:
