@@ -5,12 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"codeberg.org/puregotk/puregotk/v4/gdk"
 	"codeberg.org/puregotk/puregotk/v4/gio"
 	"codeberg.org/puregotk/puregotk/v4/glib"
+	"codeberg.org/puregotk/puregotk/v4/gobject"
 	"codeberg.org/puregotk/puregotk/v4/graphene"
 	"codeberg.org/puregotk/puregotk/v4/gtk"
 	"codeberg.org/puregotk/puregotk/v4/pango"
@@ -23,6 +26,7 @@ const normalAppID = "dev.foonfiles.FileManager"
 //	Enter / double-click   open folder or file
 //	Backspace, Alt+Up      parent folder
 //	Alt+Left               back
+//	Ctrl+L / click path    edit path in the address bar
 //	Ctrl+C / Ctrl+X        copy / cut the selection to the clipboard
 //	Ctrl+V                 paste into the current folder
 //	F2                     rename
@@ -30,6 +34,8 @@ const normalAppID = "dev.foonfiles.FileManager"
 //	Delete                 move to trash
 //	Shift+Delete           delete permanently (asks first)
 //	Ctrl+A                 select all
+//	Ctrl+H                 show/hide hidden files
+//	Ctrl+P                 show/hide file preview
 //	Menu, Shift+F10        context menu
 //	Ctrl+W                 close window
 //
@@ -101,7 +107,9 @@ type normalUI struct {
 	paths     *gtk.StringList // the model: one full path per row
 	sel       *gtk.MultiSelection
 	list      *gtk.ListView
+	pathStack *gtk.Stack
 	pathLabel *gtk.Label
+	pathEdit  *gtk.Entry
 	menu      *gtk.PopoverMenu
 	actions   map[string]*gio.SimpleAction
 
@@ -110,12 +118,23 @@ type normalUI struct {
 	statusCancel *gtk.Button
 	statusGen    int // bumps on every message, so stale hide-timers do nothing
 
-	dir     string
-	history []string         // previously visited directories, for "back"
-	entries map[string]Entry // by path
-	hasUp   bool             // the first row is ".."
-	rows    map[uintptr]*row // by GtkListItem pointer
+	paned           *gtk.Paned
+	preview         *previewWidgets
+	previewOn       bool
+	previewWide     bool
+	previewHasImage bool
+	previewGen      atomic.Int64
+	previewKey      previewCacheKey
+	surfacePtr      uintptr
 
+	dir        string
+	showHidden bool
+	history    []string         // previously visited directories, for "back"
+	entries    map[string]Entry // by path
+	hasUp      bool             // the first row is ".."
+	rows       map[uintptr]*row // by GtkListItem pointer
+
+	editingPath  bool   // address bar is showing the editable path field
 	renamePath   string // entry being renamed (or about to be, once its row is bound)
 	renaming     *row   // row whose rename field is open
 	job          *Job   // the job this window started, while it runs
@@ -161,7 +180,12 @@ var (
 )
 
 func newNormal(app *gtk.Application, startDir string) *normalUI {
-	ui := &normalUI{dir: startDir, rows: map[uintptr]*row{}, entries: map[string]Entry{}}
+	ui := &normalUI{
+		dir:       startDir,
+		rows:      map[uintptr]*row{},
+		entries:   map[string]Entry{},
+		previewOn: loadUIState(statePath()).Preview,
+	}
 	applyNormalCSS()
 
 	win := gtk.NewApplicationWindow(app)
@@ -169,22 +193,52 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 	win.SetDecorated(false) // no title bar / close button; the WM manages it
 	win.SetDefaultSize(820, 560)
 	win.ConnectCloseRequest(&nCloseRequest)
+	win.ConnectRealize(&nRealize)
 	ui.win = win
 	ui.registerObject(win.GoPointer())
 	normalWindows[win.GoPointer()] = ui
 
 	box := gtk.NewBox(gtk.OrientationVerticalValue, 0)
 
-	// Slim path bar showing the current directory.
+	// Slim path bar showing the current directory; click or Ctrl+L to edit.
 	ui.pathLabel = gtk.NewLabel(startDir)
 	ui.pathLabel.SetXalign(0)
+	ui.pathLabel.SetHexpand(true)
 	ui.pathLabel.SetEllipsize(pango.EllipsizeMiddleValue)
+	ui.pathLabel.SetCursorFromName("text")
 	ui.pathLabel.AddCssClass("foonfiles-path")
 	ui.pathLabel.AddCssClass("dim-label")
-	box.Append(&ui.pathLabel.Widget)
+	pathClick := gtk.NewGestureClick()
+	pathClick.SetButton(1)
+	ui.registerObject(pathClick.GoPointer())
+	pathClick.ConnectPressed(&nPathClick)
+	ui.pathLabel.AddController(&pathClick.EventController)
+
+	ui.pathEdit = gtk.NewEntry()
+	ui.pathEdit.AddCssClass("foonfiles-path-edit")
+	ui.registerObject(ui.pathEdit.GoPointer())
+	ui.pathEdit.ConnectActivate(&nPathActivate)
+	pathKeys := gtk.NewEventControllerKey()
+	ui.registerObject(pathKeys.GoPointer())
+	pathKeys.ConnectKeyPressed(&nPathKey)
+	ui.pathEdit.AddController(&pathKeys.EventController)
+	pathFocus := gtk.NewEventControllerFocus()
+	ui.registerObject(pathFocus.GoPointer())
+	pathFocus.ConnectLeave(&nPathFocusLeave)
+	ui.pathEdit.AddController(&pathFocus.EventController)
+
+	ui.pathStack = gtk.NewStack()
+	ui.pathStack.AddNamed(&ui.pathLabel.Widget, "label")
+	ui.pathStack.AddNamed(&ui.pathEdit.Widget, "edit")
+	box.Append(&ui.pathStack.Widget)
 
 	ui.paths = gtk.NewStringList(nil)
 	ui.sel = gtk.NewMultiSelection(ui.paths)
+	ui.registerObject(ui.sel.GoPointer())
+	nSelectionChangedOnce.Do(func() {
+		nSelectionChangedCB = glib.NewCallback(&nSelectionChangedFn)
+	})
+	gobject.SignalConnect(ui.sel.GoPointer(), "selection-changed", nSelectionChangedCB)
 
 	factory := gtk.NewSignalListItemFactory()
 	ui.registerObject(factory.GoPointer())
@@ -206,8 +260,27 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 
 	scrolled := gtk.NewScrolledWindow()
 	scrolled.SetVexpand(true)
+	scrolled.SetHexpand(true)
 	scrolled.SetChild(&ui.list.Widget)
-	box.Append(&scrolled.Widget)
+
+	ui.preview = buildPreviewWidgets()
+
+	overlay := gtk.NewOverlay()
+	overlay.SetHexpand(true)
+	overlay.SetVexpand(true)
+	overlay.SetChild(&scrolled.Widget)
+	overlay.AddOverlay(&ui.preview.floatBox.Widget)
+	overlay.SetMeasureOverlay(&ui.preview.floatBox.Widget, false)
+
+	ui.paned = gtk.NewPaned(gtk.OrientationHorizontalValue)
+	ui.paned.SetVexpand(true)
+	ui.paned.SetStartChild(&overlay.Widget)
+	ui.paned.SetEndChild(&ui.preview.sideBox.Widget)
+	ui.paned.SetResizeStartChild(true)
+	ui.paned.SetShrinkStartChild(false)
+	ui.paned.SetResizeEndChild(false)
+	ui.paned.SetShrinkEndChild(true)
+	box.Append(&ui.paned.Widget)
 
 	// Status line for running operations and errors, hidden when idle.
 	ui.status = gtk.NewBox(gtk.OrientationHorizontalValue, 8)
@@ -228,6 +301,7 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 	win.SetChild(&box.Widget)
 
 	ui.addActions()
+	ui.actions["preview"].SetState(glib.NewVariantBoolean(ui.previewOn))
 	ui.menu = gtk.NewPopoverMenuFromModel(&contextMenu().MenuModel)
 	ui.menu.SetHasArrow(false)
 	ui.menu.SetParent(&ui.list.Widget)
@@ -246,8 +320,19 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 
 const normalCSS = `
 .foonfiles-path { padding: 6px 10px; }
+.foonfiles-path-edit { min-height: 0; padding: 2px 10px; margin: 2px 4px; }
 .foonfiles-status { padding: 2px 4px 2px 10px; }
 .foonfiles-rename { min-height: 0; padding-top: 0; padding-bottom: 0; }
+.foonfiles-preview-side { padding: 12px; }
+.foonfiles-preview-float {
+	background-color: @window_bg_color;
+	border: 1px solid alpha(@window_fg_color, 0.15);
+	border-radius: 10px;
+	padding: 8px;
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+.foonfiles-preview-name { font-size: 0.9em; }
+.foonfiles-preview-meta { font-size: 0.85em; }
 `
 
 var normalCSSApplied bool
@@ -271,15 +356,20 @@ func applyNormalCSS() {
 // normalActions are the window actions ("win.<name>") with their shortcut
 // labels for the menu. The shortcuts themselves are handled in nKey, so
 // they can be ignored while a rename field has the keyboard.
-var normalActions = []struct{ name, label, accel string }{
-	{"open", "Open", "Return"},
-	{"cut", "Cut", "<Control>x"},
-	{"copy", "Copy", "<Control>c"},
-	{"paste", "Paste", "<Control>v"},
-	{"rename", "Rename…", "F2"},
-	{"new-folder", "New Folder", "<Control><Shift>n"},
-	{"trash", "Move to Trash", "Delete"},
-	{"delete", "Delete Permanently…", "<Shift>Delete"},
+var normalActions = []struct {
+	name, label, accel string
+	toggle             bool
+}{
+	{"open", "Open", "Return", false},
+	{"cut", "Cut", "<Control>x", false},
+	{"copy", "Copy", "<Control>c", false},
+	{"paste", "Paste", "<Control>v", false},
+	{"rename", "Rename…", "F2", false},
+	{"new-folder", "New Folder", "<Control><Shift>n", false},
+	{"trash", "Move to Trash", "Delete", false},
+	{"delete", "Delete Permanently…", "<Shift>Delete", false},
+	{"show-hidden", "Show Hidden Files", "<Control>h", true},
+	{"preview", "Show Preview", "<Control>p", true},
 }
 
 var theContextMenu *gio.Menu
@@ -307,6 +397,7 @@ func contextMenu() *gio.Menu {
 	section("cut", "copy", "paste")
 	section("rename", "new-folder")
 	section("trash", "delete")
+	section("show-hidden", "preview")
 	theContextMenu = menu
 	return menu
 }
@@ -314,7 +405,12 @@ func contextMenu() *gio.Menu {
 func (ui *normalUI) addActions() {
 	ui.actions = map[string]*gio.SimpleAction{}
 	for _, a := range normalActions {
-		act := gio.NewSimpleAction(a.name, nil)
+		var act *gio.SimpleAction
+		if a.toggle {
+			act = gio.NewSimpleActionStateful(a.name, nil, glib.NewVariantBoolean(false))
+		} else {
+			act = gio.NewSimpleAction(a.name, nil)
+		}
 		act.ConnectActivate(&nAction)
 		actionNames[act.GoPointer()] = a.name
 		ui.registerObject(act.GoPointer())
@@ -339,6 +435,10 @@ func (ui *normalUI) runAction(name string) {
 		ui.trashSelection()
 	case "delete":
 		ui.deleteSelection()
+	case "show-hidden":
+		ui.toggleHidden()
+	case "preview":
+		ui.togglePreview()
 	}
 }
 
@@ -419,6 +519,7 @@ var (
 			return false
 		}
 		ui.closed = true
+		ui.previewGen.Add(1)
 		if ui.job != nil {
 			ui.job.Cancel()
 		}
@@ -435,6 +536,29 @@ var (
 			delete(ui.rows, item)
 		}
 		return false // let it close
+	}
+	nRealize = func(w gtk.Widget) {
+		ui := uiByObject[w.GoPointer()]
+		if ui == nil || ui.closed {
+			return
+		}
+		if surf := ui.win.GetSurface(); surf != nil && surf.GoPointer() != ui.surfacePtr {
+			ui.surfacePtr = surf.GoPointer()
+			ui.registerObject(ui.surfacePtr)
+			surf.ConnectLayout(&nSurfaceLayout)
+		}
+	}
+	nSurfaceLayout = func(s gdk.Surface, width, _ int32) {
+		if ui := uiByObject[s.GoPointer()]; ui != nil && !ui.closed {
+			ui.onWindowWidth(width)
+		}
+	}
+	nSelectionChangedOnce sync.Once
+	nSelectionChangedCB   uintptr
+	nSelectionChangedFn   = func(selPtr uintptr, _, _ uint32, _ uintptr) {
+		if ui := uiByObject[selPtr]; ui != nil && !ui.closed {
+			ui.updatePreview()
+		}
 	}
 	nAction = func(a gio.SimpleAction, _ uintptr) {
 		if ui := uiByObject[a.GoPointer()]; ui != nil {
@@ -457,6 +581,29 @@ var (
 			return ui.onKey(keyval, state)
 		}
 		return false
+	}
+	nPathClick = func(g gtk.GestureClick, _ int32, _, _ float64) {
+		if ui := uiByObject[g.GoPointer()]; ui != nil {
+			ui.startEditPath()
+		}
+	}
+	nPathActivate = func(e gtk.Entry) {
+		if ui := uiByObject[e.GoPointer()]; ui != nil && ui.editingPath {
+			ui.endEditPath(true, true)
+		}
+	}
+	nPathKey = func(c gtk.EventControllerKey, keyval, _ uint32, _ gdk.ModifierType) bool {
+		ui := uiByObject[c.GoPointer()]
+		if ui != nil && ui.editingPath && int32(keyval) == gdk.KEY_Escape {
+			ui.endEditPath(false, true)
+			return true
+		}
+		return false
+	}
+	nPathFocusLeave = func(c gtk.EventControllerFocus) {
+		if ui := uiByObject[c.GoPointer()]; ui != nil && ui.editingPath {
+			ui.endEditPath(false, false)
+		}
 	}
 	nRenameActivate = func(e gtk.Entry) {
 		if r := rowByObject[e.GoPointer()]; r != nil && r.ui.renaming == r {
@@ -583,7 +730,7 @@ func (ui *normalUI) reload(selectPaths []string, focus bool) {
 	if selectPaths == nil {
 		selectPaths = ui.selectedPaths()
 	}
-	entries, err := listDir(ui.dir)
+	entries, err := listDir(ui.dir, ui.showHidden)
 	if err != nil {
 		ui.setStatus("Can't read folder: "+err.Error(), true, false)
 	}
@@ -627,6 +774,7 @@ func (ui *normalUI) reload(selectPaths []string, focus bool) {
 	} else if len(paths) > 0 && focus {
 		ui.list.ScrollTo(0, flags, nil)
 	}
+	ui.updatePreview()
 }
 
 // reloadAll refreshes every window showing one of dirs (all windows if dirs
@@ -673,6 +821,7 @@ func (ui *normalUI) navigate(dir string) {
 		return
 	}
 	ui.endRename(false)
+	ui.endEditPath(false, false)
 	prev := ui.dir
 	ui.history = append(ui.history, ui.dir)
 	ui.dir = abs
@@ -685,6 +834,7 @@ func (ui *normalUI) back() {
 		return
 	}
 	ui.endRename(false)
+	ui.endEditPath(false, false)
 	prev := ui.dir
 	ui.dir = ui.history[len(ui.history)-1]
 	ui.history = ui.history[:len(ui.history)-1]
@@ -730,6 +880,223 @@ func (ui *normalUI) openSelection() {
 	}
 }
 
+func (ui *normalUI) toggleHidden() {
+	ui.showHidden = !ui.showHidden
+	ui.actions["show-hidden"].SetState(glib.NewVariantBoolean(ui.showHidden))
+	ui.reload(nil, true)
+}
+
+func (ui *normalUI) togglePreview() {
+	ui.previewOn = !ui.previewOn
+	ui.actions["preview"].SetState(glib.NewVariantBoolean(ui.previewOn))
+	if err := saveUIState(statePath(), uiState{Preview: ui.previewOn}); err != nil {
+		fmt.Fprintln(os.Stderr, "foonfiles: saving state:", err)
+	}
+	if w := ui.win.GetWidth(); w > 0 {
+		ui.previewWide = previewUseSidePane(w)
+		if ui.previewOn && ui.previewWide {
+			ui.paned.SetPosition(max(520, w-previewSideWidth))
+		}
+	}
+	if !ui.previewOn {
+		ui.previewGen.Add(1)
+		ui.previewKey = previewCacheKey{}
+		ui.previewHasImage = false
+		ui.preview.clear("No preview", false, ui.previewWide)
+		return
+	}
+	ui.updatePreview()
+}
+
+func (ui *normalUI) onWindowWidth(width int32) {
+	wide := previewUseSidePane(width)
+	if wide == ui.previewWide {
+		return
+	}
+	ui.previewWide = wide
+	// Defer visibility changes out of GdkSurface::layout so GTK doesn't
+	// re-allocate widgets mid-layout.
+	runOnMain(func() {
+		if ui.closed {
+			return
+		}
+		if ui.previewOn && ui.previewWide {
+			ui.paned.SetPosition(max(520, width-previewSideWidth))
+		}
+		ui.preview.applyMode(ui.previewOn, ui.previewWide, ui.previewHasImage)
+	})
+}
+
+// updatePreview refreshes the preview pane/hover box for the current selection.
+func (ui *normalUI) updatePreview() {
+	if !ui.previewOn {
+		return
+	}
+	paths := ui.selectedPaths()
+	if len(paths) != 1 {
+		ui.previewGen.Add(1)
+		ui.previewKey = previewCacheKey{}
+		ui.previewHasImage = false
+		msg := "No preview"
+		if len(paths) > 1 {
+			msg = fmt.Sprintf("%d items selected", len(paths))
+		}
+		ui.preview.clear(msg, true, ui.previewWide)
+		return
+	}
+	e, ok := ui.entries[paths[0]]
+	if !ok || e.IsDir || !isPreviewableImage(e.Name) {
+		ui.previewGen.Add(1)
+		ui.previewKey = previewCacheKey{}
+		ui.previewHasImage = false
+		ui.preview.clear("No preview", true, ui.previewWide)
+		return
+	}
+
+	key := makePreviewKey(e)
+	if key == ui.previewKey && ui.previewHasImage {
+		ui.preview.applyMode(true, ui.previewWide, true)
+		return
+	}
+
+	if cached, hit := previewCacheGet(key); hit {
+		ui.previewGen.Add(1)
+		ui.previewKey = key
+		ui.previewHasImage = true
+		ui.preview.setImage(e, cached.tex, cached.floatTex, cached.origW, cached.origH, ui.previewWide)
+		return
+	}
+
+	gen := ui.previewGen.Add(1)
+	ui.previewKey = key
+	// Hide any stale floating preview while the new image decodes.
+	if !ui.previewWide {
+		ui.preview.applyMode(true, false, false)
+	}
+
+	go func() {
+		previewDecodeSem <- struct{}{}
+		defer func() { <-previewDecodeSem }()
+		if ui.previewGen.Load() != gen {
+			return
+		}
+		dec, err := decodePreviewImage(e.Path)
+		runOnMain(func() {
+			stale := ui.closed || ui.previewGen.Load() != gen
+			var tex, floatTex *gdk.Texture
+			if dec.pb != nil {
+				if !stale {
+					tex = gdk.NewTextureForPixbuf(dec.pb)
+				}
+				dec.pb.Unref()
+			} else if dec.tex != nil {
+				if stale {
+					dec.tex.Unref()
+				} else {
+					tex = dec.tex
+				}
+			}
+			if dec.floatPB != nil {
+				if !stale {
+					floatTex = gdk.NewTextureForPixbuf(dec.floatPB)
+				}
+				dec.floatPB.Unref()
+			}
+			if stale {
+				return
+			}
+			if err != nil || tex == nil {
+				if floatTex != nil {
+					floatTex.Unref()
+				}
+				ui.previewHasImage = false
+				ui.preview.clear("Can't preview image", true, ui.previewWide)
+				return
+			}
+			if floatTex == nil {
+				floatTex = tex
+			}
+			previewCachePut(cachedPreview{
+				key:      key,
+				tex:      tex,
+				floatTex: floatTex,
+				origW:    dec.origW,
+				origH:    dec.origH,
+			})
+			ui.previewHasImage = true
+			ui.preview.setImage(e, tex, floatTex, dec.origW, dec.origH, ui.previewWide)
+		})
+	}()
+}
+
+func (ui *normalUI) startEditPath() {
+	if ui.editingPath {
+		ui.pathEdit.GrabFocus()
+		ui.pathEdit.SelectRegion(0, -1)
+		return
+	}
+	ui.endRename(true)
+	ui.editingPath = true
+	ui.pathEdit.SetText(ui.dir)
+	ui.pathStack.SetVisibleChildName("edit")
+	ui.pathEdit.GrabFocus()
+	ui.pathEdit.SelectRegion(0, -1)
+}
+
+// endEditPath leaves address-bar editing mode. With commit set, it navigates
+// to the entered directory (staying in edit mode on error so typos can be
+// fixed). With focusList set, keyboard focus is returned to the file list.
+func (ui *normalUI) endEditPath(commit, focusList bool) {
+	if !ui.editingPath {
+		return
+	}
+	if commit {
+		target := resolvePathInput(ui.pathEdit.GetText(), ui.dir, homeDir())
+		if target != "" && target != ui.dir {
+			info, err := os.Stat(target)
+			if err != nil {
+				ui.setStatus("Can't open folder: "+err.Error(), true, false)
+				return
+			}
+			if !info.IsDir() {
+				ui.setStatus("Not a folder: "+displayPath(target, homeDir()), true, false)
+				return
+			}
+			ui.editingPath = false
+			ui.pathStack.SetVisibleChildName("label")
+			ui.navigate(target)
+			if focusList {
+				ui.list.GrabFocus()
+			}
+			return
+		}
+	}
+	ui.editingPath = false
+	ui.pathStack.SetVisibleChildName("label")
+	if focusList {
+		ui.list.GrabFocus()
+	}
+}
+
+// resolvePathInput turns text typed into the address bar into a clean
+// absolute path. "~" expands to home; relative paths are resolved against dir.
+func resolvePathInput(input, dir, home string) string {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return ""
+	}
+	switch {
+	case s == "~" && home != "":
+		return filepath.Clean(home)
+	case strings.HasPrefix(s, "~/") && home != "":
+		return filepath.Clean(filepath.Join(home, s[2:]))
+	case filepath.IsAbs(s):
+		return filepath.Clean(s)
+	default:
+		return filepath.Clean(filepath.Join(dir, s))
+	}
+}
+
 // ---- keyboard and menu --------------------------------------------------------
 
 func (ui *normalUI) onKey(keyval uint32, state gdk.ModifierType) bool {
@@ -740,11 +1107,20 @@ func (ui *normalUI) onKey(keyval uint32, state gdk.ModifierType) bool {
 	ctrl := state&gdk.ControlMaskValue != 0
 	shift := state&gdk.ShiftMaskValue != 0
 	k := int32(gdk.KeyvalToLower(keyval))
+	if ui.editingPath {
+		if ctrl && !shift && !alt && k == gdk.KEY_l {
+			ui.pathEdit.SelectRegion(0, -1)
+			return true
+		}
+		return false // the path field gets all other keys
+	}
 	switch {
 	case k == gdk.KEY_BackSpace && !ctrl && !alt, alt && k == gdk.KEY_Up:
 		ui.navigate(filepath.Dir(ui.dir))
 	case alt && k == gdk.KEY_Left:
 		ui.back()
+	case ctrl && !shift && !alt && k == gdk.KEY_l:
+		ui.startEditPath()
 	case ctrl && k == gdk.KEY_w:
 		ui.win.Close()
 	case ctrl && !shift && k == gdk.KEY_c:
@@ -758,6 +1134,10 @@ func (ui *normalUI) onKey(keyval uint32, state gdk.ModifierType) bool {
 		if ui.hasUp {
 			ui.sel.UnselectItem(0)
 		}
+	case ctrl && !shift && !alt && k == gdk.KEY_h:
+		ui.toggleHidden()
+	case ctrl && !shift && !alt && k == gdk.KEY_p:
+		ui.togglePreview()
 	case ctrl && shift && k == gdk.KEY_n:
 		ui.newFolder()
 	case k == gdk.KEY_F2 && !ctrl && !alt:
@@ -779,6 +1159,7 @@ func (ui *normalUI) onKey(keyval uint32, state gdk.ModifierType) bool {
 // clears the selection (so the menu offers Paste / New Folder).
 func (ui *normalUI) showMenu(x, y float64) {
 	ui.endRename(true)
+	ui.endEditPath(false, false)
 	if r := ui.rowAt(x, y); r != nil && r.path != "" {
 		pos := gtk.ListItemNewFromInternalPtr(r.item).GetPosition()
 		if !ui.sel.IsSelected(pos) {

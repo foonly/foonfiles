@@ -51,10 +51,10 @@ func entryIcon(e Entry) gio.Icon {
 	return fileIcon(e.Name)
 }
 
-// fileIcon returns the icon for a file name, cached by the part of the name
-// MIME globs care about (everything after the first dot, e.g. "tar.gz"), or
-// the whole name when there is no dot ("Makefile", "README").
-func fileIcon(name string) gio.Icon {
+// fileContentType returns the MIME content type guessed from name, cached by
+// the part of the name MIME globs care about (everything after the first dot,
+// e.g. "tar.gz"), or the whole name when there is no dot ("Makefile", "README").
+func fileContentType(name string) string {
 	key := name
 	if i := strings.IndexByte(name, '.'); i > 0 {
 		key = "x" + name[i:] // "x.tar.gz"; the leading part doesn't matter
@@ -68,6 +68,12 @@ func fileIcon(name string) gio.Icon {
 		}
 		typeByKey[key] = ctype
 	}
+	return ctype
+}
+
+// fileIcon returns the icon for a file name.
+func fileIcon(name string) gio.Icon {
+	ctype := fileContentType(name)
 	if icon, ok := iconsByType[ctype]; ok {
 		return icon
 	}

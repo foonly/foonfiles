@@ -54,6 +54,7 @@ var (
 	xCmdlineGetArguments  func(cmdline uintptr, argc *int32) uintptr
 	xAppLaunchCtxNotifyID func(ctx, info, files uintptr) uintptr
 	xMenuAppendSection    func(menu, label, section uintptr)
+	xPictureSetPaintable  func(picture, paintable uintptr)
 	xStrfreev             func(uintptr)
 	xFree                 func(uintptr)
 )
@@ -67,9 +68,14 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
+	gtkLib, err := purego.Dlopen("libgtk-4.so.1", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		panic(err)
+	}
 	purego.RegisterLibFunc(&xCmdlineGetArguments, gio, "g_application_command_line_get_arguments")
 	purego.RegisterLibFunc(&xAppLaunchCtxNotifyID, gio, "g_app_launch_context_get_startup_notify_id")
 	purego.RegisterLibFunc(&xMenuAppendSection, gio, "g_menu_append_section")
+	purego.RegisterLibFunc(&xPictureSetPaintable, gtkLib, "gtk_picture_set_paintable")
 	purego.RegisterLibFunc(&xStrfreev, glibLib, "g_strfreev")
 	purego.RegisterLibFunc(&xFree, glibLib, "g_free")
 }

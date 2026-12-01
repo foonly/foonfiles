@@ -37,12 +37,15 @@ libgtk4-layer-shell0`). If gtk4-layer-shell lives somewhere unusual, point
 | `Enter` / double-click | open folder or file |
 | `Backspace`, `Alt+↑` | parent folder |
 | `Alt+←` | back |
+| `Ctrl+L` / click path bar | edit path (`Enter` to go, `Esc` to cancel) |
 | `Ctrl`/`Shift`+click, `Shift+↑/↓`, `Ctrl+A` | select several entries (or drag a rubber band) |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | copy / cut / paste files |
 | `F2` | rename (inline) |
 | `Ctrl+Shift+N` | new folder |
 | `Delete` | move to trash |
 | `Shift+Delete` | delete permanently (asks first) |
+| `Ctrl+H` | show/hide hidden files |
+| `Ctrl+P` | show/hide image preview (side pane when wide, floating box when narrow; remembered across restarts) |
 | right-click, `Menu`, `Shift+F10` | context menu with all of the above |
 | `Ctrl+W` | close window |
 

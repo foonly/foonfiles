@@ -20,13 +20,17 @@ type Entry struct {
 }
 
 // listDir returns the entries of dir, sorted folders-first then by name.
-func listDir(dir string) ([]Entry, error) {
+// When showHidden is false, entries whose names start with "." are omitted.
+func listDir(dir string, showHidden bool) ([]Entry, error) {
 	des, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	entries := make([]Entry, 0, len(des))
 	for _, de := range des {
+		if !showHidden && strings.HasPrefix(de.Name(), ".") {
+			continue
+		}
 		info, err := de.Info()
 		if err != nil {
 			continue

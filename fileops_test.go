@@ -20,7 +20,7 @@ func TestListDirSortsDirsFirst(t *testing.T) {
 		}
 	}
 
-	entries, err := listDir(dir)
+	entries, err := listDir(dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestListDirSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	entries, err := listDir(dir)
+	entries, err := listDir(dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +61,50 @@ func TestListDirSymlinks(t *testing.T) {
 	}
 	if entries[1].Name != "broken" || entries[1].IsDir {
 		t.Errorf("broken = %+v, want IsDir=false", entries[1])
+	}
+}
+
+func TestListDirHidden(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".secret-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "visible-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".secret-file"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "visible-file"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hidden, err := listDir(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHidden := []string{"visible-dir", "visible-file"}
+	if len(hidden) != len(wantHidden) {
+		t.Fatalf("showHidden=false: got %d entries (%+v), want %d", len(hidden), hidden, len(wantHidden))
+	}
+	for i, w := range wantHidden {
+		if hidden[i].Name != w {
+			t.Errorf("showHidden=false entry %d = %q, want %q", i, hidden[i].Name, w)
+		}
+	}
+
+	shown, err := listDir(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantShown := []string{".secret-dir", "visible-dir", ".secret-file", "visible-file"}
+	if len(shown) != len(wantShown) {
+		t.Fatalf("showHidden=true: got %d entries (%+v), want %d", len(shown), shown, len(wantShown))
+	}
+	for i, w := range wantShown {
+		if shown[i].Name != w {
+			t.Errorf("showHidden=true entry %d = %q, want %q", i, shown[i].Name, w)
+		}
 	}
 }
 
