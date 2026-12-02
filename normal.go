@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,7 +25,8 @@ const normalAppID = "dev.foonfiles.FileManager"
 
 // Keyboard shortcuts in normal mode (there is no header bar):
 //
-//	Enter / double-click   open folder or file
+//	Enter / double-click   open folder, archive, or file
+//	Ctrl+E                 extract selected archive(s) here
 //	Backspace, Alt+Up      parent folder
 //	Alt+Left               back
 //	Ctrl+L / click path    edit path in the address bar
@@ -49,6 +52,8 @@ const normalAppID = "dev.foonfiles.FileManager"
 //	foonfiles --reuse-window dir    shows dir in the most recently focused
 //	                                window, or opens one if there is none
 func runNormal(startDir string, reuse bool) {
+	defer cleanupAllArchiveMounts()
+
 	app := gtk.NewApplication(normalAppID, gio.GApplicationHandlesCommandLineValue)
 	defer app.Unref()
 	theApp = app
@@ -107,6 +112,7 @@ type normalUI struct {
 	paths     *gtk.StringList // the model: one full path per row
 	sel       *gtk.MultiSelection
 	list      *gtk.ListView
+	scrolled  *gtk.ScrolledWindow
 	pathStack *gtk.Stack
 	pathLabel *gtk.Label
 	pathEdit  *gtk.Entry
@@ -118,28 +124,34 @@ type normalUI struct {
 	statusCancel *gtk.Button
 	statusGen    int // bumps on every message, so stale hide-timers do nothing
 
-	paned           *gtk.Paned
-	preview         *previewWidgets
-	previewOn       bool
-	previewWide     bool
-	previewHasImage bool
-	previewGen      atomic.Int64
-	previewKey      previewCacheKey
-	surfacePtr      uintptr
+	paned             *gtk.Paned
+	preview           *previewWidgets
+	previewOn         bool
+	previewWide       bool
+	previewHasContent bool
+	previewGen        atomic.Int64
+	previewKey        previewCacheKey
+	previewCancel     context.CancelFunc
+	surfacePtr        uintptr
 
 	dir        string
+	loadedDir  string           // directory currently populated in ui.paths
 	showHidden bool
 	history    []string         // previously visited directories, for "back"
 	entries    map[string]Entry // by path
 	hasUp      bool             // the first row is ".."
 	rows       map[uintptr]*row // by GtkListItem pointer
 
-	editingPath  bool   // address bar is showing the editable path field
-	renamePath   string // entry being renamed (or about to be, once its row is bound)
-	renaming     *row   // row whose rename field is open
-	job          *Job   // the job this window started, while it runs
-	ownedObjects []uintptr
-	closed       bool
+	editingPath      bool   // address bar is showing the editable path field
+	renamePath       string // entry being renamed (or about to be, once its row is bound)
+	renaming         *row   // row whose rename field is open
+	hasDeletedAnchor bool // remembers where deleted/vanished selection sat for Up/Down
+	deletedAnchor    int
+	archiveOpenGen   atomic.Int64
+	archiveCancel    context.CancelFunc
+	job              *Job // the job this window started, while it runs
+	ownedObjects     []uintptr
+	closed           bool
 }
 
 // row holds the widgets of one list row.
@@ -262,6 +274,7 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 	scrolled.SetVexpand(true)
 	scrolled.SetHexpand(true)
 	scrolled.SetChild(&ui.list.Widget)
+	ui.scrolled = scrolled
 
 	ui.preview = buildPreviewWidgets()
 
@@ -325,14 +338,43 @@ const normalCSS = `
 .foonfiles-rename { min-height: 0; padding-top: 0; padding-bottom: 0; }
 .foonfiles-preview-side { padding: 12px; }
 .foonfiles-preview-float {
-	background-color: @window_bg_color;
-	border: 1px solid alpha(@window_fg_color, 0.15);
+	background-color: @theme_bg_color;
+	border: 1px solid alpha(@theme_fg_color, 0.15);
 	border-radius: 10px;
 	padding: 8px;
 	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
 }
-.foonfiles-preview-name { font-size: 0.9em; }
-.foonfiles-preview-meta { font-size: 0.85em; }
+.foonfiles-preview-name {
+	line-height: 1.3;
+	padding: 2px 0;
+}
+.foonfiles-preview-meta {
+	font-size: 0.85em;
+	line-height: 1.25;
+}
+.foonfiles-preview-text-frame {
+	background-color: alpha(@theme_fg_color, 0.04);
+	border: 1px solid alpha(@theme_fg_color, 0.14);
+	border-radius: 6px;
+	margin-bottom: 4px;
+}
+.foonfiles-preview-text,
+.foonfiles-preview-text text {
+	background-color: transparent;
+	font-size: 0.85em;
+}
+.foonfiles-preview-float-text {
+	font-family: monospace;
+	font-size: 0.8em;
+}
+.foonfiles-preview-info-name {
+	font-weight: 600;
+	line-height: 1.3;
+	padding: 2px 0;
+}
+.foonfiles-preview-info-details {
+	font-size: 0.85em;
+}
 `
 
 var normalCSSApplied bool
@@ -361,6 +403,7 @@ var normalActions = []struct {
 	toggle             bool
 }{
 	{"open", "Open", "Return", false},
+	{"extract", "Extract Here", "<Control>e", false},
 	{"cut", "Cut", "<Control>x", false},
 	{"copy", "Copy", "<Control>c", false},
 	{"paste", "Paste", "<Control>v", false},
@@ -393,7 +436,7 @@ func contextMenu() *gio.Menu {
 		// a "" label would show an empty header; the section needs NULL
 		xMenuAppendSection(menu.GoPointer(), 0, s.GoPointer())
 	}
-	section("open")
+	section("open", "extract")
 	section("cut", "copy", "paste")
 	section("rename", "new-folder")
 	section("trash", "delete")
@@ -423,6 +466,8 @@ func (ui *normalUI) runAction(name string) {
 	switch name {
 	case "open":
 		ui.openSelection()
+	case "extract":
+		ui.extractSelection()
 	case "cut", "copy":
 		ui.copySelection(name == "cut")
 	case "paste":
@@ -445,13 +490,16 @@ func (ui *normalUI) runAction(name string) {
 // updateActions enables the menu entries that make sense right now.
 func (ui *normalUI) updateActions() {
 	n := len(ui.selectedPaths())
+	ro := ui.inArchive()
 	ui.actions["open"].SetEnabled(n > 0)
-	ui.actions["cut"].SetEnabled(n > 0)
+	ui.actions["extract"].SetEnabled(!ro && len(ui.selectedArchives()) > 0 && ui.job == nil)
+	ui.actions["cut"].SetEnabled(!ro && n > 0)
 	ui.actions["copy"].SetEnabled(n > 0)
-	ui.actions["rename"].SetEnabled(n == 1)
-	ui.actions["trash"].SetEnabled(n > 0)
-	ui.actions["delete"].SetEnabled(n > 0)
-	ui.actions["paste"].SetEnabled(ui.job == nil)
+	ui.actions["rename"].SetEnabled(!ro && n == 1)
+	ui.actions["new-folder"].SetEnabled(!ro)
+	ui.actions["trash"].SetEnabled(!ro && n > 0)
+	ui.actions["delete"].SetEnabled(!ro && n > 0)
+	ui.actions["paste"].SetEnabled(!ro && ui.job == nil)
 }
 
 // ---- shared signal handlers ---------------------------------------------------
@@ -520,6 +568,8 @@ var (
 		}
 		ui.closed = true
 		ui.previewGen.Add(1)
+		ui.cancelPreview()
+		ui.cancelArchiveOpen()
 		if ui.job != nil {
 			ui.job.Cancel()
 		}
@@ -557,6 +607,9 @@ var (
 	nSelectionChangedCB   uintptr
 	nSelectionChangedFn   = func(selPtr uintptr, _, _ uint32, _ uintptr) {
 		if ui := uiByObject[selPtr]; ui != nil && !ui.closed {
+			if ui.hasDeletedAnchor && ui.hasSelection() {
+				ui.hasDeletedAnchor = false
+			}
 			ui.updatePreview()
 		}
 	}
@@ -566,8 +619,15 @@ var (
 		}
 	}
 	nCancelJob = func(b gtk.Button) {
-		if ui := uiByObject[b.GoPointer()]; ui != nil && ui.job != nil {
+		ui := uiByObject[b.GoPointer()]
+		if ui == nil {
+			return
+		}
+		if ui.job != nil {
 			ui.job.Cancel()
+			ui.setStatus("Cancelling…", false, true)
+		} else if ui.archiveCancel != nil {
+			ui.archiveCancel()
 			ui.setStatus("Cancelling…", false, true)
 		}
 	}
@@ -727,7 +787,9 @@ func (r *row) fill(e Entry, up bool) {
 // (or the first row). The focus is applied later, during layout, so it must
 // be off when something else (the rename field) is about to take the focus.
 func (ui *normalUI) reload(selectPaths []string, focus bool) {
+	prevFirst := -1
 	if selectPaths == nil {
+		prevFirst = ui.firstSelectedPos()
 		selectPaths = ui.selectedPaths()
 	}
 	entries, err := listDir(ui.dir, ui.showHidden)
@@ -736,7 +798,7 @@ func (ui *normalUI) reload(selectPaths []string, focus bool) {
 	}
 	paths := make([]string, 0, len(entries)+1)
 	ui.entries = make(map[string]Entry, len(entries)+1)
-	parent := filepath.Dir(ui.dir)
+	parent, _ := parentDir(ui.dir)
 	ui.hasUp = parent != ui.dir
 	if ui.hasUp {
 		paths = append(paths, parent)
@@ -746,10 +808,44 @@ func (ui *normalUI) reload(selectPaths []string, focus bool) {
 		paths = append(paths, e.Path)
 		ui.entries[e.Path] = e
 	}
-	ui.paths.Splice(0, ui.paths.GetNItems(), paths)
 
-	ui.pathLabel.SetLabel(displayPath(ui.dir, homeDir()))
-	ui.win.SetTitle("foonfiles — " + filepath.Base(ui.dir))
+	sameDir := ui.loadedDir == ui.dir
+	ui.loadedDir = ui.dir
+	var savedVScroll float64
+	if sameDir && !focus && ui.scrolled != nil {
+		if vadj := ui.scrolled.GetVadjustment(); vadj != nil {
+			savedVScroll = vadj.GetValue()
+		}
+	}
+	if sameDir {
+		n := ui.paths.GetNItems()
+		oldPaths := make([]string, n)
+		for i := uint32(0); i < n; i++ {
+			oldPaths[i] = ui.paths.GetString(i)
+		}
+		for _, ed := range diffStringList(oldPaths, paths) {
+			if ed.remove == 1 && len(ed.add) == 0 {
+				ui.paths.Remove(ed.pos)
+			} else {
+				ui.paths.Splice(ed.pos, ed.remove, ed.add)
+			}
+		}
+		for _, r := range ui.rows {
+			if r.path == "" || ui.renaming == r {
+				continue
+			}
+			if e, ok := ui.entries[r.path]; ok {
+				pos := gtk.ListItemNewFromInternalPtr(r.item).GetPosition()
+				r.fill(e, ui.hasUp && pos == 0)
+			}
+		}
+	} else {
+		ui.paths.Splice(0, ui.paths.GetNItems(), paths)
+	}
+
+	vdir := virtualPath(ui.dir)
+	ui.pathLabel.SetLabel(displayPath(vdir, homeDir()))
+	ui.win.SetTitle("foonfiles — " + filepath.Base(vdir))
 
 	pos := map[string]uint32{}
 	for i, p := range paths {
@@ -765,16 +861,113 @@ func (ui *normalUI) reload(selectPaths []string, focus bool) {
 			}
 		}
 	}
+	ui.hasDeletedAnchor = false
 	flags := gtk.ListScrollNoneValue
 	if focus {
 		flags = gtk.ListScrollFocusValue
 	}
 	if first >= 0 {
-		ui.list.ScrollTo(uint32(first), flags, nil)
+		if focus || !sameDir {
+			ui.list.ScrollTo(uint32(first), flags, nil)
+		}
+	} else if prevFirst >= 0 && len(paths) > 0 {
+		// All previously selected items vanished (e.g. deleted, trashed, or
+		// moved away). Remember the gap position so Down selects the entry
+		// below and Up selects the entry above, and move GtkListView's focus
+		// (without selecting) to the neighbouring row so GTK doesn't fall back
+		// to focusing row 0 and jumping to the top.
+		ui.hasDeletedAnchor = true
+		ui.deletedAnchor = min(prevFirst, len(paths))
+		keepPos := uint32(min(ui.deletedAnchor, len(paths)-1))
+		ui.list.ScrollTo(keepPos, gtk.ListScrollFocusValue, nil)
 	} else if len(paths) > 0 && focus {
 		ui.list.ScrollTo(0, flags, nil)
 	}
+	if sameDir && !focus && savedVScroll > 0 && ui.scrolled != nil {
+		if vadj := ui.scrolled.GetVadjustment(); vadj != nil {
+			vadj.SetValue(savedVScroll)
+		}
+		dir := ui.dir
+		runOnMain(func() {
+			if ui.closed || ui.dir != dir || ui.scrolled == nil {
+				return
+			}
+			if vadj := ui.scrolled.GetVadjustment(); vadj != nil {
+				vadj.SetValue(savedVScroll)
+			}
+		})
+	}
 	ui.updatePreview()
+}
+
+type listEdit struct {
+	pos    uint32
+	remove uint32
+	add    []string
+}
+
+// diffStringList returns minimal splice operations that transform old into
+// want while leaving unchanged items untouched (preserving GtkListView scroll
+// position and bound row widgets across in-place reloads).
+func diffStringList(old, want []string) []listEdit {
+	oldRem := make(map[string]int, len(old))
+	for _, s := range old {
+		oldRem[s]++
+	}
+	wantRem := make(map[string]int, len(want))
+	for _, s := range want {
+		wantRem[s]++
+	}
+
+	var edits []listEdit
+	emit := func(pos, remove uint32, add []string) {
+		if remove == 0 && len(add) == 0 {
+			return
+		}
+		if n := len(edits); n > 0 && len(edits[n-1].add) == 0 && edits[n-1].pos == pos {
+			edits[n-1].remove += remove
+			edits[n-1].add = add
+			return
+		}
+		edits = append(edits, listEdit{pos: pos, remove: remove, add: add})
+	}
+
+	i, j, cur := 0, 0, 0
+	for i < len(old) || j < len(want) {
+		if i < len(old) && j < len(want) && old[i] == want[j] {
+			oldRem[old[i]]--
+			wantRem[want[j]]--
+			i++
+			j++
+			cur++
+			continue
+		}
+		if i < len(old) && wantRem[old[i]] == 0 {
+			start := i
+			for i < len(old) && wantRem[old[i]] == 0 {
+				oldRem[old[i]]--
+				i++
+			}
+			emit(uint32(cur), uint32(i-start), nil)
+			continue
+		}
+		if j < len(want) && oldRem[want[j]] == 0 {
+			start := j
+			for j < len(want) && oldRem[want[j]] == 0 {
+				wantRem[want[j]]--
+				j++
+			}
+			emit(uint32(cur), 0, want[start:j])
+			cur += j - start
+			continue
+		}
+		// Both old[i] and want[j] exist in the other slice, so relative order
+		// changed. Drop old[i] here; it will be re-inserted when j reaches it.
+		oldRem[old[i]]--
+		emit(uint32(cur), 1, nil)
+		i++
+	}
+	return edits
 }
 
 // reloadAll refreshes every window showing one of dirs (all windows if dirs
@@ -811,6 +1004,60 @@ func (ui *normalUI) selectedPaths() []string {
 	return out
 }
 
+func (ui *normalUI) firstSelectedPos() int {
+	set := ui.sel.GetSelection()
+	defer set.Unref()
+	for i := uint64(0); i < set.GetSize(); i++ {
+		pos := set.GetNth(uint32(i))
+		if ui.hasUp && pos == 0 {
+			continue
+		}
+		return int(pos)
+	}
+	return -1
+}
+
+func (ui *normalUI) hasSelection() bool {
+	set := ui.sel.GetSelection()
+	defer set.Unref()
+	return set.GetSize() > 0
+}
+
+// deletedAnchorTarget returns the row index to select when pressing Up (dir < 0)
+// or Down (dir > 0) from the gap left by deleted entries at anchor in a list of
+// count rows. Returns -1 when the list is empty.
+func deletedAnchorTarget(anchor, count, dir int) int {
+	if count <= 0 {
+		return -1
+	}
+	target := anchor
+	if dir < 0 {
+		target = anchor - 1
+	}
+	if target < 0 {
+		return 0
+	}
+	if target >= count {
+		return count - 1
+	}
+	return target
+}
+
+func (ui *normalUI) selectFromDeletedAnchor(dir int) bool {
+	if !ui.hasDeletedAnchor {
+		return false
+	}
+	target := deletedAnchorTarget(ui.deletedAnchor, int(ui.paths.GetNItems()), dir)
+	ui.hasDeletedAnchor = false
+	if target < 0 {
+		return false
+	}
+	ui.sel.SelectItem(uint32(target), true)
+	ui.list.ScrollTo(uint32(target), gtk.ListScrollFocusValue|gtk.ListScrollSelectValue, nil)
+	ui.list.GrabFocus()
+	return true
+}
+
 // navigate switches to dir, remembering the current one for "back".
 func (ui *normalUI) navigate(dir string) {
 	abs, err := filepath.Abs(dir)
@@ -820,6 +1067,7 @@ func (ui *normalUI) navigate(dir string) {
 	if info, err := os.Stat(abs); err != nil || !info.IsDir() {
 		return
 	}
+	ui.cancelArchiveOpen()
 	ui.endRename(false)
 	ui.endEditPath(false, false)
 	prev := ui.dir
@@ -833,6 +1081,7 @@ func (ui *normalUI) back() {
 	if len(ui.history) == 0 {
 		return
 	}
+	ui.cancelArchiveOpen()
 	ui.endRename(false)
 	ui.endEditPath(false, false)
 	prev := ui.dir
@@ -841,16 +1090,116 @@ func (ui *normalUI) back() {
 	ui.reload(selectIfChild(prev, ui.dir), true)
 }
 
-// selectIfChild returns [prev] if prev is directly inside dir, else an empty
-// (non-nil) selection.
+// selectIfChild returns [child] if prev (or the archive mounted at prev) is
+// directly inside dir, else an empty (non-nil) selection.
 func selectIfChild(prev, dir string) []string {
-	if filepath.Dir(prev) == dir {
-		return []string{prev}
+	_, child := parentDir(prev)
+	if filepath.Dir(child) == dir {
+		return []string{child}
 	}
 	return []string{}
 }
 
-// activate handles double-click/Enter on a row: enter folders, open files.
+func (ui *normalUI) inArchive() bool {
+	return isInArchive(ui.dir)
+}
+
+func (ui *normalUI) isArchive(e Entry) bool {
+	return !e.IsDir && isBrowsableArchive(e.Name, fileContentType(e.Name))
+}
+
+func (ui *normalUI) selectedArchives() []string {
+	var out []string
+	for _, p := range ui.selectedPaths() {
+		if e, ok := ui.entries[p]; ok && ui.isArchive(e) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (ui *normalUI) cancelArchiveOpen() {
+	ui.archiveOpenGen.Add(1)
+	if ui.archiveCancel != nil {
+		ui.archiveCancel()
+		ui.archiveCancel = nil
+	}
+}
+
+func archiveMountInUse(tempDir string) bool {
+	for _, ui := range normalWindows {
+		if ui.closed {
+			continue
+		}
+		if ui.dir == tempDir || isInside(ui.dir, tempDir) {
+			return true
+		}
+		for _, h := range ui.history {
+			if h == tempDir || isInside(h, tempDir) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// openArchive extracts e to a cached temp folder (if not already mounted) and
+// navigates into it as a read-only virtual subfolder.
+func (ui *normalUI) openArchive(e Entry) {
+	key := makeArchiveMountKey(e)
+	if m := lookupArchiveMount(key); m != nil {
+		ui.navigate(m.tempDir)
+		return
+	}
+	ui.cancelArchiveOpen()
+	gen := ui.archiveOpenGen.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	ui.archiveCancel = cancel
+
+	ctype := fileContentType(e.Name)
+	vroot := virtualPath(e.Path)
+	ui.setStatus(fmt.Sprintf("Opening “%s”…", e.Name), false, true)
+
+	go func() {
+		tempDir, err := os.MkdirTemp("", "foonfiles-archive-*")
+		if err == nil {
+			err = extractArchive(ctx, e.Path, ctype, tempDir)
+		}
+		if err != nil {
+			removeTreeForce(tempDir)
+		}
+		runOnMain(func() {
+			if ui.closed || ui.archiveOpenGen.Load() != gen {
+				if err == nil {
+					go removeTreeForce(tempDir)
+				}
+				return
+			}
+			ui.archiveCancel = nil
+			if errors.Is(err, errCancelled) {
+				ui.setStatus("Cancelled", false, false)
+				return
+			}
+			if err != nil {
+				ui.setStatus(fmt.Sprintf("Can't open archive: %v", err), true, false)
+				return
+			}
+			if ui.job == nil {
+				ui.status.SetVisible(false)
+			}
+			m := &archiveMount{
+				key:         key,
+				archivePath: e.Path,
+				virtualRoot: vroot,
+				tempDir:     tempDir,
+			}
+			registerArchiveMount(m, archiveMountInUse)
+			ui.navigate(m.tempDir)
+		})
+	}()
+}
+
+// activate handles double-click/Enter on a row: enter folders/archives, open files.
 func (ui *normalUI) activate(pos int) {
 	if pos < 0 || pos >= int(ui.paths.GetNItems()) {
 		return
@@ -863,18 +1212,27 @@ func (ui *normalUI) activate(pos int) {
 		ui.navigate(e.Path)
 		return
 	}
+	if ui.isArchive(e) {
+		ui.openArchive(e)
+		return
+	}
 	openPath(e.Path)
 }
 
-// openSelection opens all selected files, or enters the selected folder.
+// openSelection opens all selected files, or enters the selected folder/archive.
 func (ui *normalUI) openSelection() {
 	paths := ui.selectedPaths()
 	for _, p := range paths {
-		if e := ui.entries[p]; e.IsDir {
+		e := ui.entries[p]
+		if e.IsDir {
 			if len(paths) == 1 {
 				ui.navigate(p)
 			}
 			continue
+		}
+		if len(paths) == 1 && ui.isArchive(e) {
+			ui.openArchive(e)
+			return
 		}
 		openPath(p)
 	}
@@ -884,6 +1242,13 @@ func (ui *normalUI) toggleHidden() {
 	ui.showHidden = !ui.showHidden
 	ui.actions["show-hidden"].SetState(glib.NewVariantBoolean(ui.showHidden))
 	ui.reload(nil, true)
+}
+
+func (ui *normalUI) cancelPreview() {
+	if ui.previewCancel != nil {
+		ui.previewCancel()
+		ui.previewCancel = nil
+	}
 }
 
 func (ui *normalUI) togglePreview() {
@@ -900,8 +1265,9 @@ func (ui *normalUI) togglePreview() {
 	}
 	if !ui.previewOn {
 		ui.previewGen.Add(1)
+		ui.cancelPreview()
 		ui.previewKey = previewCacheKey{}
-		ui.previewHasImage = false
+		ui.previewHasContent = false
 		ui.preview.clear("No preview", false, ui.previewWide)
 		return
 	}
@@ -923,7 +1289,7 @@ func (ui *normalUI) onWindowWidth(width int32) {
 		if ui.previewOn && ui.previewWide {
 			ui.paned.SetPosition(max(520, width-previewSideWidth))
 		}
-		ui.preview.applyMode(ui.previewOn, ui.previewWide, ui.previewHasImage)
+		ui.preview.applyMode(ui.previewOn, ui.previewWide, ui.previewHasContent)
 	})
 }
 
@@ -935,8 +1301,9 @@ func (ui *normalUI) updatePreview() {
 	paths := ui.selectedPaths()
 	if len(paths) != 1 {
 		ui.previewGen.Add(1)
+		ui.cancelPreview()
 		ui.previewKey = previewCacheKey{}
-		ui.previewHasImage = false
+		ui.previewHasContent = false
 		msg := "No preview"
 		if len(paths) > 1 {
 			msg = fmt.Sprintf("%d items selected", len(paths))
@@ -945,42 +1312,53 @@ func (ui *normalUI) updatePreview() {
 		return
 	}
 	e, ok := ui.entries[paths[0]]
-	if !ok || e.IsDir || !isPreviewableImage(e.Name) {
+	if !ok {
 		ui.previewGen.Add(1)
+		ui.cancelPreview()
 		ui.previewKey = previewCacheKey{}
-		ui.previewHasImage = false
+		ui.previewHasContent = false
 		ui.preview.clear("No preview", true, ui.previewWide)
 		return
 	}
 
-	key := makePreviewKey(e)
-	if key == ui.previewKey && ui.previewHasImage {
+	key := makePreviewKey(e, ui.showHidden)
+	if key == ui.previewKey && ui.previewHasContent {
 		ui.preview.applyMode(true, ui.previewWide, true)
 		return
 	}
 
 	if cached, hit := previewCacheGet(key); hit {
 		ui.previewGen.Add(1)
+		ui.cancelPreview()
 		ui.previewKey = key
-		ui.previewHasImage = true
-		ui.preview.setImage(e, cached.tex, cached.floatTex, cached.origW, cached.origH, ui.previewWide)
+		ui.previewHasContent = true
+		ui.preview.show(e, cached, ui.previewWide)
 		return
 	}
 
 	gen := ui.previewGen.Add(1)
+	ui.cancelPreview()
+	ctx, cancel := context.WithCancel(context.Background())
+	ui.previewCancel = cancel
 	ui.previewKey = key
-	// Hide any stale floating preview while the new image decodes.
+	req := makePreviewRequest(e, ui.showHidden)
+
+	// Hide any stale floating preview while the new item decodes.
 	if !ui.previewWide {
 		ui.preview.applyMode(true, false, false)
 	}
 
 	go func() {
-		previewDecodeSem <- struct{}{}
-		defer func() { <-previewDecodeSem }()
+		select {
+		case previewDecodeSem <- struct{}{}:
+			defer func() { <-previewDecodeSem }()
+		case <-ctx.Done():
+			return
+		}
 		if ui.previewGen.Load() != gen {
 			return
 		}
-		dec, err := decodePreviewImage(e.Path)
+		dec := decodePreview(ctx, req)
 		runOnMain(func() {
 			stale := ui.closed || ui.previewGen.Load() != gen
 			var tex, floatTex *gdk.Texture
@@ -1005,26 +1383,32 @@ func (ui *normalUI) updatePreview() {
 			if stale {
 				return
 			}
-			if err != nil || tex == nil {
+			if dec.kind == previewDisplayVisual && tex == nil {
 				if floatTex != nil {
 					floatTex.Unref()
 				}
-				ui.previewHasImage = false
-				ui.preview.clear("Can't preview image", true, ui.previewWide)
+				ui.previewHasContent = false
+				ui.preview.clear("Can't preview file", true, ui.previewWide)
 				return
 			}
-			if floatTex == nil {
+			if dec.kind == previewDisplayVisual && floatTex == nil {
 				floatTex = tex
 			}
-			previewCachePut(cachedPreview{
-				key:      key,
-				tex:      tex,
-				floatTex: floatTex,
-				origW:    dec.origW,
-				origH:    dec.origH,
-			})
-			ui.previewHasImage = true
-			ui.preview.setImage(e, tex, floatTex, dec.origW, dec.origH, ui.previewWide)
+			cp := cachedPreview{
+				key:       key,
+				kind:      dec.kind,
+				tex:       tex,
+				floatTex:  floatTex,
+				title:     dec.title,
+				subtitle:  dec.subtitle,
+				meta:      dec.meta,
+				floatMeta: dec.floatMeta,
+				text:      dec.text,
+				floatText: dec.floatText,
+			}
+			previewCachePut(cp)
+			ui.previewHasContent = true
+			ui.preview.show(e, cp, ui.previewWide)
 		})
 	}()
 }
@@ -1037,7 +1421,7 @@ func (ui *normalUI) startEditPath() {
 	}
 	ui.endRename(true)
 	ui.editingPath = true
-	ui.pathEdit.SetText(ui.dir)
+	ui.pathEdit.SetText(virtualPath(ui.dir))
 	ui.pathStack.SetVisibleChildName("edit")
 	ui.pathEdit.GrabFocus()
 	ui.pathEdit.SelectRegion(0, -1)
@@ -1051,14 +1435,33 @@ func (ui *normalUI) endEditPath(commit, focusList bool) {
 		return
 	}
 	if commit {
-		target := resolvePathInput(ui.pathEdit.GetText(), ui.dir, homeDir())
-		if target != "" && target != ui.dir {
+		curVirtual := virtualPath(ui.dir)
+		target := resolvePathInput(ui.pathEdit.GetText(), curVirtual, homeDir())
+		if target != "" && target != curVirtual {
+			if real, ok := realPathFromVirtual(target); ok {
+				target = real
+			}
 			info, err := os.Stat(target)
 			if err != nil {
 				ui.setStatus("Can't open folder: "+err.Error(), true, false)
 				return
 			}
 			if !info.IsDir() {
+				name := filepath.Base(target)
+				if isBrowsableArchive(name, fileContentType(name)) {
+					ui.editingPath = false
+					ui.pathStack.SetVisibleChildName("label")
+					ui.openArchive(Entry{
+						Name:  name,
+						Path:  target,
+						Size:  info.Size(),
+						Mtime: info.ModTime(),
+					})
+					if focusList {
+						ui.list.GrabFocus()
+					}
+					return
+				}
 				ui.setStatus("Not a folder: "+displayPath(target, homeDir()), true, false)
 				return
 			}
@@ -1115,10 +1518,17 @@ func (ui *normalUI) onKey(keyval uint32, state gdk.ModifierType) bool {
 		return false // the path field gets all other keys
 	}
 	switch {
+	case ui.hasDeletedAnchor && !ctrl && !alt && (k == gdk.KEY_Down || k == gdk.KEY_KP_Down):
+		return ui.selectFromDeletedAnchor(+1)
+	case ui.hasDeletedAnchor && !ctrl && !alt && (k == gdk.KEY_Up || k == gdk.KEY_KP_Up):
+		return ui.selectFromDeletedAnchor(-1)
 	case k == gdk.KEY_BackSpace && !ctrl && !alt, alt && k == gdk.KEY_Up:
-		ui.navigate(filepath.Dir(ui.dir))
+		parent, _ := parentDir(ui.dir)
+		ui.navigate(parent)
 	case alt && k == gdk.KEY_Left:
 		ui.back()
+	case ctrl && !shift && !alt && k == gdk.KEY_e:
+		ui.extractSelection()
 	case ctrl && !shift && !alt && k == gdk.KEY_l:
 		ui.startEditPath()
 	case ctrl && k == gdk.KEY_w:
@@ -1239,6 +1649,10 @@ func (ui *normalUI) setStatus(msg string, isError, working bool) {
 
 // startRename opens the rename field for the single selected entry.
 func (ui *normalUI) startRename() {
+	if ui.inArchive() {
+		ui.setStatus("Archive is read-only", false, false)
+		return
+	}
 	paths := ui.selectedPaths()
 	if len(paths) != 1 {
 		if len(paths) > 1 {
@@ -1308,6 +1722,10 @@ func (ui *normalUI) endRename(commit bool) {
 }
 
 func (ui *normalUI) newFolder() {
+	if ui.inArchive() {
+		ui.setStatus("Archive is read-only", false, false)
+		return
+	}
 	p, err := newFolder(ui.dir, "New Folder")
 	if err != nil {
 		ui.setStatus("Can't create folder: "+err.Error(), true, false)
@@ -1321,6 +1739,10 @@ func (ui *normalUI) newFolder() {
 // ---- clipboard, trash, delete --------------------------------------------------
 
 func (ui *normalUI) copySelection(cut bool) {
+	if cut && ui.inArchive() {
+		ui.setStatus("Archive is read-only", false, false)
+		return
+	}
 	paths := ui.selectedPaths()
 	if len(paths) == 0 {
 		return
@@ -1334,6 +1756,10 @@ func (ui *normalUI) copySelection(cut bool) {
 }
 
 func (ui *normalUI) paste() {
+	if ui.inArchive() {
+		ui.setStatus("Archive is read-only", false, false)
+		return
+	}
 	if ui.job != nil {
 		return
 	}
@@ -1355,13 +1781,36 @@ func (ui *normalUI) paste() {
 	})
 }
 
+func (ui *normalUI) extractSelection() {
+	if ui.inArchive() {
+		ui.setStatus("Archive is read-only", false, false)
+		return
+	}
+	if ui.job != nil {
+		return
+	}
+	archives := ui.selectedArchives()
+	if len(archives) == 0 {
+		return
+	}
+	ui.startJob(&Job{Kind: JobExtract, Srcs: archives, DstDir: ui.dir}, false)
+}
+
 func (ui *normalUI) trashSelection() {
+	if ui.inArchive() {
+		ui.setStatus("Archive is read-only", false, false)
+		return
+	}
 	if paths := ui.selectedPaths(); len(paths) > 0 && ui.job == nil {
 		ui.startJob(&Job{Kind: JobTrash, Srcs: paths, Trash: gioTrash}, false)
 	}
 }
 
 func (ui *normalUI) deleteSelection() {
+	if ui.inArchive() {
+		ui.setStatus("Archive is read-only", false, false)
+		return
+	}
 	paths := ui.selectedPaths()
 	if len(paths) == 0 || ui.job != nil {
 		return
@@ -1438,7 +1887,13 @@ func (ui *normalUI) jobDone(job *Job, res JobResult, clearCut bool) {
 		ui.reload(res.Created, true)
 	}
 
-	done := map[JobKind]string{JobCopy: "Copied", JobMove: "Moved", JobTrash: "Moved to trash", JobDelete: "Deleted"}[job.Kind]
+	done := map[JobKind]string{
+		JobCopy:    "Copied",
+		JobMove:    "Moved",
+		JobTrash:   "Moved to trash",
+		JobDelete:  "Deleted",
+		JobExtract: "Extracted",
+	}[job.Kind]
 	switch {
 	case len(res.Errors) > 0:
 		msg := fmt.Sprintf("Couldn't finish: %v", res.Errors[0])
@@ -1448,7 +1903,7 @@ func (ui *normalUI) jobDone(job *Job, res JobResult, clearCut bool) {
 		ui.setStatus(msg, true, false)
 	case res.Cancelled:
 		ui.setStatus("Cancelled", false, false)
-	case job.Kind == JobCopy || job.Kind == JobMove:
+	case job.Kind == JobCopy || job.Kind == JobMove || job.Kind == JobExtract:
 		ui.setStatus(fmt.Sprintf("%s %s", done, countItems(res.Created)), false, false)
 	default:
 		ui.setStatus(fmt.Sprintf("%s %s", done, countItems(job.Srcs)), false, false)

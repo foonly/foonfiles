@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 )
@@ -15,14 +17,15 @@ import (
 type JobKind int
 
 const (
-	JobCopy   JobKind = iota // copy Srcs into DstDir
-	JobMove                  // move Srcs into DstDir
-	JobTrash                 // move Srcs to the trash
-	JobDelete                // delete Srcs permanently
+	JobCopy    JobKind = iota // copy Srcs into DstDir
+	JobMove                   // move Srcs into DstDir
+	JobTrash                  // move Srcs to the trash
+	JobDelete                 // delete Srcs permanently
+	JobExtract                // extract archive Srcs into DstDir (or each Src's folder)
 )
 
 func (k JobKind) verb() string {
-	return [...]string{"Copying", "Moving", "Moving to trash", "Deleting"}[k]
+	return [...]string{"Copying", "Moving", "Moving to trash", "Deleting", "Extracting"}[k]
 }
 
 // ConflictChoice is the answer to "the target already exists".
@@ -63,6 +66,8 @@ type Job struct {
 	Trash func(path string) error
 
 	cancelled  atomic.Bool
+	cancelMu   sync.Mutex
+	cancelFn   context.CancelFunc
 	fileAnswer *ConflictChoice // "apply to all" answers
 	dirAnswer  *ConflictChoice
 	buf        []byte // reused across copyFile calls
@@ -70,7 +75,7 @@ type Job struct {
 
 // JobResult reports what a finished Job did.
 type JobResult struct {
-	Created   []string // top-level paths created in DstDir (copy/move)
+	Created   []string // top-level paths created in DstDir (copy/move/extract)
 	Errors    []error
 	Cancelled bool
 }
@@ -79,7 +84,32 @@ var errCancelled = errors.New("cancelled")
 
 // Cancel asks a running job to stop as soon as possible. Safe from any
 // goroutine.
-func (j *Job) Cancel() { j.cancelled.Store(true) }
+func (j *Job) Cancel() {
+	j.cancelled.Store(true)
+	j.cancelMu.Lock()
+	fn := j.cancelFn
+	j.cancelMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (j *Job) jobContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	j.cancelMu.Lock()
+	j.cancelFn = cancel
+	alreadyCancelled := j.cancelled.Load()
+	j.cancelMu.Unlock()
+	if alreadyCancelled {
+		cancel()
+	}
+	return ctx, func() {
+		cancel()
+		j.cancelMu.Lock()
+		j.cancelFn = nil
+		j.cancelMu.Unlock()
+	}
+}
 
 // Run performs the job and returns its result.
 func (j *Job) Run() JobResult {
@@ -108,6 +138,12 @@ func (j *Job) Run() JobResult {
 			}
 		case JobDelete:
 			err = os.RemoveAll(src)
+		case JobExtract:
+			var created string
+			created, err = j.extract(src)
+			if created != "" && err == nil {
+				res.Created = append(res.Created, created)
+			}
 		}
 		if errors.Is(err, errCancelled) {
 			res.Cancelled = true
@@ -123,10 +159,31 @@ func (j *Job) Run() JobResult {
 	return res
 }
 
+// extract unpacks archive src into DstDir (defaulting to src's folder),
+// unwrapping a single top-level folder or placing multiple entries in a folder
+// named after the archive.
+func (j *Job) extract(src string) (string, error) {
+	dstDir := j.DstDir
+	if dstDir == "" {
+		dstDir = filepath.Dir(src)
+	}
+	ctx, done := j.jobContext()
+	defer done()
+
+	stageDir, srcPath, targetName, err := stageExtract(ctx, src, "", dstDir)
+	if stageDir != "" {
+		defer removeTreeForce(stageDir)
+	}
+	if err != nil {
+		return "", err
+	}
+	return j.transfer(srcPath, filepath.Join(dstDir, targetName))
+}
+
 // transfer copies or moves src to dst, resolving conflicts. It returns the
 // path it actually created ("" if skipped).
 func (j *Job) transfer(src, dst string) (string, error) {
-	move := j.Kind == JobMove
+	move := j.Kind == JobMove || j.Kind == JobExtract
 	srcInfo, err := os.Lstat(src)
 	if err != nil {
 		return "", err
@@ -205,7 +262,7 @@ func (j *Job) merge(src, dst string) error {
 			return err
 		}
 	}
-	if j.Kind == JobMove {
+	if j.Kind == JobMove || j.Kind == JobExtract {
 		// remove the source folder if everything got moved out of it
 		if left, err := os.ReadDir(src); err == nil && len(left) == 0 {
 			return os.Remove(src)

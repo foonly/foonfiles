@@ -30,11 +30,18 @@ installed (Arch: `gtk4 gtk4-layer-shell`; Debian/Ubuntu: `libgtk-4-1
 libgtk4-layer-shell0`). If gtk4-layer-shell lives somewhere unusual, point
 `FOONFILES_LAYER_SHELL_LIB` at the `.so` file.
 
+Optional tools extend file previews and archive support when installed:
+`pdftoppm`/`pdfinfo` (poppler) for PDF previews,
+`ffmpegthumbnailer`/`ffmpeg`/`ffprobe` for video thumbnails and audio metadata
+or cover art, and `bsdtar` or `7z` for `.tar.xz`/`.tar.zst`/`.7z`/`.rar`
+archives (`.zip`, `.tar`, `.tar.gz`, and `.tar.bz2` are handled natively in Go).
+
 ## Keys (normal mode)
 
 | Key | Action |
 |---|---|
-| `Enter` / double-click | open folder or file |
+| `Enter` / double-click | open folder, browse inside archive (read-only), or open file |
+| `Ctrl+E` | extract selected archive(s) here (unwraps a single top-level folder, otherwise creates a folder named after the archive) |
 | `Backspace`, `Alt+↑` | parent folder |
 | `Alt+←` | back |
 | `Ctrl+L` / click path bar | edit path (`Enter` to go, `Esc` to cancel) |
@@ -45,7 +52,7 @@ libgtk4-layer-shell0`). If gtk4-layer-shell lives somewhere unusual, point
 | `Delete` | move to trash |
 | `Shift+Delete` | delete permanently (asks first) |
 | `Ctrl+H` | show/hide hidden files |
-| `Ctrl+P` | show/hide image preview (side pane when wide, floating box when narrow; remembered across restarts) |
+| `Ctrl+P` | show/hide file preview (side pane when wide, floating box when narrow; remembered across restarts). Supports images, text & source code, PDFs, videos, audio (tags & cover art), archives, folders, and a generic file info card. |
 | right-click, `Menu`, `Shift+F10` | context menu with all of the above |
 | `Ctrl+W` | close window |
 
