@@ -150,6 +150,9 @@ type normalUI struct {
 	archiveOpenGen   atomic.Int64
 	archiveCancel    context.CancelFunc
 	job              *Job // the job this window started, while it runs
+	pendingDragPaths []string
+	dropHoverRow     *row
+	dropListActive   bool
 	ownedObjects     []uintptr
 	closed           bool
 }
@@ -167,6 +170,7 @@ type row struct {
 	mod      *gtk.Label
 	keysPtr  uintptr
 	focusPtr uintptr
+	dragPtr  uintptr
 	path     string // bound path, "" while unbound
 }
 
@@ -176,10 +180,14 @@ func (ui *normalUI) registerObject(ptr uintptr) {
 }
 
 func (r *row) cleanup() {
+	if r.ui.dropHoverRow == r {
+		r.ui.dropHoverRow = nil
+	}
 	delete(rowByObject, r.box.GoPointer())
 	delete(rowByObject, r.edit.GoPointer())
 	delete(rowByObject, r.keysPtr)
 	delete(rowByObject, r.focusPtr)
+	delete(rowByObject, r.dragPtr)
 }
 
 // Signal handlers are shared by all windows and rows (purego can only make
@@ -269,6 +277,8 @@ func newNormal(app *gtk.Application, startDir string) *normalUI {
 	ui.registerObject(click.GoPointer())
 	click.ConnectPressed(&nRightClick)
 	ui.list.AddController(&click.EventController)
+
+	ui.attachDropTarget()
 
 	scrolled := gtk.NewScrolledWindow()
 	scrolled.SetVexpand(true)
@@ -374,6 +384,22 @@ const normalCSS = `
 }
 .foonfiles-preview-info-details {
 	font-size: 0.85em;
+}
+.foonfiles-drag-icon {
+	background-color: @theme_bg_color;
+	border: 1px solid alpha(@theme_fg_color, 0.22);
+	border-radius: 8px;
+	padding: 6px 10px;
+	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+.foonfiles-drop-row {
+	background-color: alpha(@theme_selected_bg_color, 0.22);
+	outline: 1px solid alpha(@theme_selected_bg_color, 0.7);
+	border-radius: 6px;
+}
+.foonfiles-drop-active {
+	outline: 2px solid alpha(@theme_selected_bg_color, 0.6);
+	outline-offset: -2px;
 }
 `
 
@@ -543,6 +569,9 @@ var (
 			if ui.renaming == r {
 				ui.endRename(false) // scrolled away while renaming
 			}
+			if ui.dropHoverRow == r {
+				ui.setDropHighlight(nil, ui.dropListActive)
+			}
 			r.path = ""
 		}
 	}
@@ -567,6 +596,8 @@ var (
 			return false
 		}
 		ui.closed = true
+		ui.pendingDragPaths = nil
+		ui.setDropHighlight(nil, false)
 		ui.previewGen.Add(1)
 		ui.cancelPreview()
 		ui.cancelArchiveOpen()
@@ -756,6 +787,8 @@ func (ui *normalUI) makeRow(item uintptr) *row {
 	r.mod.SetSizeRequest(170, -1)
 	r.mod.SetXalign(1)
 	r.box.Append(&r.mod.Widget)
+
+	r.attachDragSource()
 	return r
 }
 

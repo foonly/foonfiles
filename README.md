@@ -64,8 +64,12 @@ for all remaining conflicts. Pasting a copy into its own folder makes
 
 The clipboard uses the same formats as other file managers
 (`x-special/gnome-copied-files`, `text/uri-list`, plus plain paths), so files
-can be copied between foonfiles and other apps. Trash is the standard
-freedesktop trash; on mounts without one (e.g. `/tmp`) use `Shift+Delete`.
+can be copied between foonfiles and other apps. Files and folders can also be
+dragged out to other apps (offering `text/uri-list` and plain paths) and
+dragged into a foonfiles window or onto a folder row (copying by default, or
+moving when dragged onto a folder row within the same window; hold `Ctrl` to
+copy instead). Trash is the standard freedesktop trash; on mounts without one
+(e.g. `/tmp`) use `Shift+Delete`.
 
 ## Hyprland configuration
 
